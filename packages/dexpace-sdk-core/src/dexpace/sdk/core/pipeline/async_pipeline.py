@@ -31,11 +31,11 @@ type _AsyncStep = (
     AsyncPolicy
     | Callable[
         [Request, CallContext],
-        Request | None | Awaitable[Request | None],
+        Request | Awaitable[Request | None] | None,
     ]
     | Callable[
         [AsyncResponse, CallContext],
-        AsyncResponse | None | Awaitable[AsyncResponse | None],
+        AsyncResponse | Awaitable[AsyncResponse | None] | None,
     ]
 )
 

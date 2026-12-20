@@ -40,7 +40,7 @@ class _AsyncSansIORequestRunner(AsyncPolicy):
 
     def __init__(
         self,
-        step: Callable[[Request, CallContext], Request | None | Awaitable[Request | None]],
+        step: Callable[[Request, CallContext], Request | Awaitable[Request | None] | None],
     ) -> None:
         self._step = step
 
@@ -62,7 +62,7 @@ class _AsyncSansIOResponseRunner(AsyncPolicy):
         self,
         step: Callable[
             [AsyncResponse, CallContext],
-            AsyncResponse | None | Awaitable[AsyncResponse | None],
+            AsyncResponse | Awaitable[AsyncResponse | None] | None,
         ],
     ) -> None:
         self._step = step
