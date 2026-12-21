@@ -25,6 +25,8 @@ two parallel variants:
    ```python
    def stamp_response(response, ctx):
        return response.with_header("X-Server-Stamp", "ok")
+
+
    stamp_response.side = "response"
    ```
 

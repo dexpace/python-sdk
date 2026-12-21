@@ -42,15 +42,15 @@ Each is a `@dataclass(frozen=True, slots=True)`. `MediaType`, `Url`, and
 from dexpace.sdk.core.http.common import ETag, HttpRange, MediaType, Url
 
 mt = MediaType.parse("application/json; charset=utf-8")
-mt.charset                          # "utf-8"
+mt.charset  # "utf-8"
 
 url = Url.parse("https://api.example.com:8443/v1?a=1&b=2")
-url.host, url.port                  # ("api.example.com", 8443)
+url.host, url.port  # ("api.example.com", 8443)
 
 tag = ETag(value="abc")
-str(tag)                            # '"abc"'
+str(tag)  # '"abc"'
 
-HttpRange(0, 100).to_header_value() # "bytes=0-99"
+HttpRange(0, 100).to_header_value()  # "bytes=0-99"
 ```
 
 `RequestConditions` bundles `If-Match` / `If-None-Match` /

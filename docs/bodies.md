@@ -39,7 +39,7 @@ yourself before the first send.
 ```python
 with http_client.execute(request) as response:
     if response.is_success:
-        text = response.body.string()       # decodes per media-type charset
+        text = response.body.string()  # decodes per media-type charset
         # or response.body.bytes() for raw bytes
         # or `for chunk in response.body.iter_bytes(8192): ...` to stream
 ```

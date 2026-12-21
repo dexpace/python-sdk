@@ -22,6 +22,7 @@ Two mechanisms live here:
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import shutil
 import typing
@@ -143,8 +144,11 @@ def test_policy_abstract_member_set_is_pinned(
     # method would break every existing subclass, so the abstract set is pinned.
     assert policy.__abstractmethods__ == abstract
     # The declared class-level requirements (wired by the pipeline, not the
-    # subclass) are likewise frozen so neither silently grows.
-    assert set(policy.__dict__.get("__annotations__", {})) == {"STAGE", "next"}
+    # subclass) are likewise frozen so neither silently grows. For a class,
+    # ``inspect.get_annotations`` returns only its own (not inherited)
+    # annotations and, unlike a raw ``__dict__`` read, stays correct under the
+    # PEP 649/749 lazy-annotation model of Python 3.14+.
+    assert set(inspect.get_annotations(policy)) == {"STAGE", "next"}
 
 
 def _copy_source_trees(destination: Path) -> None:
