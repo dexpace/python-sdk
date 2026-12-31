@@ -75,7 +75,7 @@ class AsyncRequestBody(ABC):
     ) -> int:
         """Drain the body into ``stream``. Returns total bytes written."""
         total = 0
-        async for chunk in self.aiter_bytes(chunk_size):
+        async for chunk in _aiter_body_chunks(self, chunk_size):
             await stream.write(chunk)
             total += len(chunk)
         return total
@@ -89,7 +89,7 @@ class AsyncRequestBody(ABC):
         if self.is_replayable():
             return self
         chunks: list[bytes] = []
-        async for chunk in self.aiter_bytes():
+        async for chunk in _aiter_body_chunks(self):
             chunks.append(chunk)
         return _AsyncBytesBody(b"".join(chunks), self.media_type())
 
@@ -271,17 +271,18 @@ class _AsyncStreamBody(AsyncRequestBody):
 
 
 async def _async_exact_length(
-    chunks: AsyncGenerator[bytes, None],
+    chunks: AsyncIterator[bytes],
     declared: int,
 ) -> AsyncIterator[bytes]:
-    """Verify that an async generator yields exactly ``declared`` bytes.
+    """Verify that an async iterator yields exactly ``declared`` bytes.
 
     Async twin of `_exact_length` — rejects overflowing chunks before yielding,
     verifies EOF before yielding the final boundary chunk, and shields
-    ``chunks.aclose()`` on exit so stream teardown survives cancellation.
+    ``chunks.aclose()`` on exit when present so stream teardown survives
+    cancellation.
 
     Args:
-        chunks: Source async generator of ``bytes`` chunks.
+        chunks: Source async iterator of ``bytes`` chunks.
         declared: Non-negative expected total byte count.
 
     Yields:
@@ -306,9 +307,23 @@ async def _async_exact_length(
                 return
             yield chunk
     finally:
-        await _shielded_cleanup(chunks.aclose())
+        aclose = getattr(chunks, "aclose", None)
+        if callable(aclose):
+            await _shielded_cleanup(aclose())
     if sent != declared:
         raise ValueError(f"body ended after {sent} of {declared} bytes")
+
+
+def _aiter_body_chunks(
+    body: AsyncRequestBody,
+    chunk_size: int = 64 * 1024,
+) -> AsyncIterator[bytes]:
+    """Iterate ``body``, enforcing ``body.content_length()`` when known."""
+    chunks = body.aiter_bytes(chunk_size)
+    declared = body.content_length()
+    if declared >= 0:
+        return _async_exact_length(chunks, declared)
+    return chunks
 
 
 __all__ = ["AsyncRequestBody", "SupportsAsyncRead", "SupportsAsyncWrite"]

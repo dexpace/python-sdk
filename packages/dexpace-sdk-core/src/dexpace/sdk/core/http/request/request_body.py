@@ -213,7 +213,7 @@ class RequestBody(ABC):
             The number of bytes written.
         """
         total = 0
-        for chunk in self.iter_bytes(chunk_size):
+        for chunk in _iter_body_chunks(self, chunk_size):
             stream.write(chunk)
             total += len(chunk)
         return total
@@ -241,7 +241,7 @@ class RequestBody(ABC):
         """
         if self.is_replayable():
             return self
-        return _BytesBody(b"".join(self.iter_bytes()), self.media_type())
+        return _BytesBody(b"".join(_iter_body_chunks(self)), self.media_type())
 
     # ----- Factories ------------------------------------------------------
 

@@ -195,3 +195,42 @@ async def test_async_iter_boundary_overflow_and_short_raise() -> None:
 
     exact = AsyncRequestBody.from_async_iter(_yield_chunks([b"he", b"l", b""]), content_length=3)
     assert await _adrain(exact) == b"hel"
+
+
+async def test_custom_async_subclass_enforces_declared_length_in_to_replayable_and_write_to() -> (
+    None
+):
+    class _CustomAsyncBody(AsyncRequestBody):
+        def __init__(self, chunks: list[bytes], declared: int) -> None:
+            self._chunks = chunks
+            self._declared = declared
+
+        def media_type(self) -> None:
+            return None
+
+        def content_length(self) -> int:
+            return self._declared
+
+        def aiter_bytes(self, chunk_size: int = 64 * 1024) -> AsyncIterator[bytes]:
+            del chunk_size
+            return _yield_chunks(self._chunks)
+
+    class _Sink:
+        def __init__(self) -> None:
+            self.parts: list[bytes] = []
+
+        async def write(self, data: bytes) -> int:
+            self.parts.append(data)
+            return len(data)
+
+    with pytest.raises(ValueError, match="declared 3 bytes"):
+        await _CustomAsyncBody([b"he", b"llo"], declared=3).to_replayable()
+    with pytest.raises(ValueError, match="2 of 5 bytes"):
+        await _CustomAsyncBody([b"hi"], declared=5).to_replayable()
+    with pytest.raises(ValueError, match="declared 3 bytes"):
+        await _CustomAsyncBody([b"he", b"llo"], declared=3).write_to(_Sink())
+    with pytest.raises(ValueError, match="2 of 5 bytes"):
+        await _CustomAsyncBody([b"hi"], declared=5).write_to(_Sink())
+    sink = _Sink()
+    assert await _CustomAsyncBody([b"he", b"l"], declared=3).write_to(sink) == 3
+    assert b"".join(sink.parts) == b"hel"

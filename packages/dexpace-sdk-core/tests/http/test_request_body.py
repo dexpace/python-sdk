@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from io import BytesIO
 from pathlib import Path
 
@@ -417,3 +417,31 @@ class TestDeclaredContentLengthEnforcement:
     def test_exact_match_with_trailing_empty_chunks_succeeds(self) -> None:
         body = RequestBody.from_iter([b"he", b"", b"l", b""], content_length=3)
         assert _drain(body) == b"hel"
+
+    def test_custom_subclass_enforces_declared_length_in_to_replayable_and_write_to(self) -> None:
+        class _CustomBody(RequestBody):
+            def __init__(self, chunks: list[bytes], declared: int) -> None:
+                self._chunks = chunks
+                self._declared = declared
+
+            def media_type(self) -> None:
+                return None
+
+            def content_length(self) -> int:
+                return self._declared
+
+            def iter_bytes(self, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+                del chunk_size
+                yield from self._chunks
+
+        with pytest.raises(ValueError, match="declared 3 bytes"):
+            _CustomBody([b"he", b"llo"], declared=3).to_replayable()
+        with pytest.raises(ValueError, match="2 of 5 bytes"):
+            _CustomBody([b"hi"], declared=5).to_replayable()
+        with pytest.raises(ValueError, match="declared 3 bytes"):
+            _CustomBody([b"he", b"llo"], declared=3).write_to(BytesIO())
+        with pytest.raises(ValueError, match="2 of 5 bytes"):
+            _CustomBody([b"hi"], declared=5).write_to(BytesIO())
+        sink = BytesIO()
+        assert _CustomBody([b"he", b"l"], declared=3).write_to(sink) == 3
+        assert sink.getvalue() == b"hel"
