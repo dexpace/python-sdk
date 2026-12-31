@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Final
 
 from ..errors import HttpResponseError
+from ..http.response.async_loggable_response_body import AsyncLoggableResponseBody
 from ..http.response.async_response_body import AsyncResponseBody
 from ._outcome import Failure, Outcome, Success
 
@@ -169,6 +170,7 @@ async def _ato_http_error(
         mapped = error_map.get(int(buffered.status))
         if mapped is not None:
             error = mapped(response=buffered)
+    await error.aread_body(max_body_bytes)
     if read_error is not None:
         error.add_note(f"error response body buffering failed: {read_error!r}")
     return error
@@ -180,12 +182,10 @@ async def _abuffer_error_response(
 ) -> tuple[AsyncResponse, Exception | None]:
     """Buffer the async error body up to the cap, guaranteeing the response closes.
 
-    Returns the response re-bodied with the captured prefix as an in-memory
-    ``AsyncResponseBody`` (readable after the transport handle is released),
-    plus any ``Exception`` raised while reading. There is no async
-    ``LoggableResponseBody``, so the captured prefix is exposed on the response
-    body itself rather than through ``HttpResponseError.body_snapshot``, which
-    is sync-only.
+    Returns the response re-bodied with a repeatable-read
+    ``AsyncLoggableResponseBody`` holding the captured prefix (readable after
+    the transport handle is released), plus any ``Exception`` raised while
+    reading (the partial prefix is retained).
     """
     body = response.body
     if body is None:
@@ -194,7 +194,8 @@ async def _abuffer_error_response(
         prefix, read_error = await _aread_capped(body, max_body_bytes)
     finally:
         await response.close()
-    return response.with_body(AsyncResponseBody.from_bytes(prefix)), read_error
+    captured = AsyncResponseBody.from_bytes(prefix)
+    return response.with_body(AsyncLoggableResponseBody(captured)), read_error
 
 
 async def _aread_capped(body: AsyncResponseBody, cap: int) -> tuple[bytes, Exception | None]:

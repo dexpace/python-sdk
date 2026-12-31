@@ -220,10 +220,10 @@ class LoggableResponseBody(ResponseBody):
 
     def _run_drain(self) -> None:
         """Capture up to the cap, deciding the fits-cap vs exceeds-cap regime."""
-        it = self._inner.iter_bytes()
         chunks: list[bytes] = []
         captured = 0
         try:
+            it = self._inner.iter_bytes()
             for chunk in it:
                 remaining = self._max - captured
                 if len(chunk) <= remaining:

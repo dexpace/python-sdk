@@ -46,8 +46,11 @@ The taxonomy has two branches, split by whether a response was ever received:
   classifier and *baked once* at construction, so a later change to a retry
   policy's configured status set never mutates an already-built error. It also
   carries a bounded, replayable copy of the error body via
-  `read_body(max_bytes=ERROR_BODY_MAX_BYTES)` (default cap: 1 MiB) for repeatable
-  post-mortem inspection; `body_snapshot` remains the non-consuming preview.
+  `read_body(max_bytes=ERROR_BODY_MAX_BYTES)` /
+  `await aread_body(max_bytes=ERROR_BODY_MAX_BYTES)` (default cap: 1 MiB) for
+  repeatable post-mortem inspection; `AsyncServiceCore` and SSE connections
+  drain the error body before closing so `err.read_body()` returns it on both
+  sync and async paths. `body_snapshot` remains the non-consuming preview.
 
 `ServiceResponseError` is the in-between case (request sent, but the response
 could not be parsed): it is deliberately *not* on the always-retryable transport
