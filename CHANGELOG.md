@@ -49,8 +49,9 @@ Changed).
   whole call rather than a single attempt or hop. Both `default_pipeline` and
   `default_async_pipeline` wire it, so the async stack now reports the same
   lifecycle alongside the attempt-level events its retry / redirect policies
-  already emit. Only `TracingPolicy`'s per-attempt OpenTelemetry span policy
-  remains sync-only.
+  already emit. `AsyncLoggingPolicy` and `AsyncTracingPolicy` have also been
+  added, and `default_async_pipeline` wires both alongside
+  `AsyncOperationTracingPolicy`.
 - **HTTP tracer** (`instrumentation.http_tracer`). An adapter-style tracer base
   whose per-event methods default to no-ops, so a subclass overrides only the
   events it cares about. Wired through the tracing policy for span emission.
@@ -158,11 +159,11 @@ The following were intentionally left out of this round and are **not** included
   errors themselves.
 - **`sendfile` fast-path** — file bodies are streamed via the existing
   `iter_bytes` path; no zero-copy `sendfile` transport optimisation was added.
-- **Async OpenTelemetry spans / logging** — the per-attempt span policy
-  (`TracingPolicy`) and `LoggingPolicy` ship sync-only, so
-  `default_async_pipeline` emits the per-operation `HttpTracer` lifecycle and
-  attempt-level events but no OpenTelemetry spans or structured request /
-  response logs.
+- **Async OpenTelemetry spans / logging** — `AsyncLoggingPolicy` and
+  `AsyncTracingPolicy` now exist and are wired by `default_async_pipeline`,
+  so the async default stack emits both per-attempt structured logs and
+  per-attempt OpenTelemetry spans alongside the per-operation `HttpTracer`
+  lifecycle.
 - **MCP support** — no Model Context Protocol integration is included.
 - **Java SDK items** — the Java counterpart lives in a separate repository and
   was out of scope here.
