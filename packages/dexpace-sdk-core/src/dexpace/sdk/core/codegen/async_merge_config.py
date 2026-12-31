@@ -68,8 +68,10 @@ def merge_async_config(
             ``pipeline`` is given.
         set_date: Forwarded to `default_async_pipeline`. Ignored when
             ``pipeline`` is given.
-        auth: Forwarded to `default_async_pipeline`. Ignored when
-            ``pipeline`` is given.
+        auth: Optional default auth policy installed as the fallback inside
+            ``Stage.AUTH``'s dispatch policy when building around
+            ``transport``; operation- and call-level auth overrides still take
+            precedence. Ignored when ``pipeline`` is given.
         logging: Forwarded to `default_async_pipeline`. Ignored when
             ``pipeline`` is given.
         tracing: Forwarded to `default_async_pipeline`. Ignored when
@@ -142,7 +144,7 @@ def _build_pipeline(
         retry=retry,
         set_date=set_date,
         client_identity=client_identity,
-        auth=auth if auth is not None else _AsyncAuthDispatchPolicy(),
+        auth=_AsyncAuthDispatchPolicy(default=auth),
         logging=logging,
         tracing=tracing,
     )

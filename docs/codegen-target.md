@@ -180,15 +180,16 @@ stamping policy that realises it). Resolution is deliberately strict:
 
 The resolver selects the policy and parks it under `ctx.options["auth"]`.
 Pipelines built by `ServiceCore` / `AsyncServiceCore` (from `transport=`) and
-by `merge_config` / `merge_async_config` (when no static `auth=` is passed)
-wire a `Stage.AUTH` dispatch policy that applies that resolved policy on every
-request (shallow-copying it per call so token caches stay shared without
-mutating the registered instance). A caller supplying a custom borrowed
-`pipeline=` directly handles authentication on that pipeline. The petstore
-canary exercises all three resolution outcomes: the operation tier winning over
-a client default, falling back to the client default when an operation declares
-none, and failing loudly when a present tier is unsatisfiable (with no request
-sent).
+by `merge_config` / `merge_async_config` wire a `Stage.AUTH` dispatch policy
+that applies that resolved policy on every request (falling back to any static
+`auth=` given to `merge_config` / `merge_async_config` when a call resolves no
+policy, and shallow-copying the active policy per call so token caches stay
+shared without mutating registered instances). A caller supplying a custom
+borrowed `pipeline=` directly handles authentication on that pipeline. The
+petstore canary exercises all three resolution outcomes: the operation tier
+winning over a client default, falling back to the client default when an
+operation declares none, and failing loudly when a present tier is unsatisfiable
+(with no request sent).
 
 ## Service defaults (the Tier-2 seam)
 

@@ -160,64 +160,66 @@ def _async_registry() -> AuthRegistry[AsyncPolicy]:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_all_auth_tiers_stamp_headers_on_wire(mode: str) -> None:
-    reply = (200, _JSON, b'{"ok": true}')
-    if mode == "sync":
-        t = _FakeSyncTransport(reply)
-        core = ServiceCore(
-            base_url=_BASE,
-            transport=t,
-            auth=AuthDescriptor.of(AuthRequirement("apikey")),
-            auth_registry=_sync_registry(),
-        )
-        core.execute_request(_req()).close()
-        core.execute(_op(), OperationInput()).close()
-        core.execute(
-            _op(auth=AuthDescriptor.of(AuthRequirement("opkey"))), OperationInput()
-        ).close()
-        core.execute(
+def _run_sync_tier_matrix(reply: tuple[int, Sequence[tuple[str, str]], bytes]) -> list[Request]:
+    t = _FakeSyncTransport(reply)
+    core = ServiceCore(
+        base_url=_BASE,
+        transport=t,
+        auth=AuthDescriptor.of(AuthRequirement("apikey")),
+        auth_registry=_sync_registry(),
+    )
+    core.execute_request(_req()).close()
+    core.execute(_op(), OperationInput()).close()
+    core.execute(_op(auth=AuthDescriptor.of(AuthRequirement("opkey"))), OperationInput()).close()
+    core.execute(
+        _op(auth=AuthDescriptor.of(AuthRequirement("opkey"))),
+        OperationInput(),
+        auth=AuthDescriptor.of(AuthRequirement("callkey")),
+    ).close()
+    core.execute(
+        _op(),
+        OperationInput(),
+        auth=KeyCredentialPolicy(KeyCredential("k-byo"), "X-Byo-Key"),
+    ).close()
+    ServiceCore(base_url=_BASE, transport=t).execute(_op(), OperationInput()).close()
+    return t.seen
+
+
+async def _run_async_tier_matrix(
+    reply: tuple[int, Sequence[tuple[str, str]], bytes],
+) -> list[Request]:
+    at = _FakeAsyncTransport(reply)
+    acore = AsyncServiceCore(
+        base_url=_BASE,
+        transport=at,
+        auth=AuthDescriptor.of(AuthRequirement("apikey")),
+        auth_registry=_async_registry(),
+    )
+    await (await acore.execute_request(_req())).close()
+    await (await acore.execute(_op(), OperationInput())).close()
+    await (
+        await acore.execute(_op(auth=AuthDescriptor.of(AuthRequirement("opkey"))), OperationInput())
+    ).close()
+    await (
+        await acore.execute(
             _op(auth=AuthDescriptor.of(AuthRequirement("opkey"))),
             OperationInput(),
             auth=AuthDescriptor.of(AuthRequirement("callkey")),
-        ).close()
-        core.execute(
-            _op(),
-            OperationInput(),
-            auth=KeyCredentialPolicy(KeyCredential("k-byo"), "X-Byo-Key"),
-        ).close()
-        ServiceCore(base_url=_BASE, transport=t).execute(_op(), OperationInput()).close()
-        seen = t.seen
-    else:
-        at = _FakeAsyncTransport(reply)
-        acore = AsyncServiceCore(
-            base_url=_BASE,
-            transport=at,
-            auth=AuthDescriptor.of(AuthRequirement("apikey")),
-            auth_registry=_async_registry(),
         )
-        await (await acore.execute_request(_req())).close()
-        await (await acore.execute(_op(), OperationInput())).close()
-        await (
-            await acore.execute(
-                _op(auth=AuthDescriptor.of(AuthRequirement("opkey"))), OperationInput()
-            )
-        ).close()
-        await (
-            await acore.execute(
-                _op(auth=AuthDescriptor.of(AuthRequirement("opkey"))),
-                OperationInput(),
-                auth=AuthDescriptor.of(AuthRequirement("callkey")),
-            )
-        ).close()
-        await (
-            await acore.execute(_op(), OperationInput(), auth=_AsyncKeyPolicy("X-Byo-Key", "k-byo"))
-        ).close()
-        await (
-            await AsyncServiceCore(base_url=_BASE, transport=at).execute(_op(), OperationInput())
-        ).close()
-        seen = at.seen
+    ).close()
+    await (
+        await acore.execute(_op(), OperationInput(), auth=_AsyncKeyPolicy("X-Byo-Key", "k-byo"))
+    ).close()
+    await (
+        await AsyncServiceCore(base_url=_BASE, transport=at).execute(_op(), OperationInput())
+    ).close()
+    return at.seen
 
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_all_auth_tiers_stamp_headers_on_wire(mode: str) -> None:
+    reply = (200, _JSON, b'{"ok": true}')
+    seen = _run_sync_tier_matrix(reply) if mode == "sync" else await _run_async_tier_matrix(reply)
     assert seen[0].headers.get("X-Api-Key") == "k-client"
     assert seen[1].headers.get("X-Api-Key") == "k-client"
     assert seen[2].headers.get("X-Op-Key") == "k-op"
@@ -377,3 +379,129 @@ async def test_merge_config_wires_auth_dispatch_when_no_static_auth(mode: str) -
         seen = at.seen
 
     assert seen[0].headers.get("X-Api-Key") == "k-client"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_merge_config_static_auth_falls_back_and_honors_overrides(mode: str) -> None:
+    defaults = ServiceDefaults(base_url=_BASE)
+    reply = (200, _JSON, b"{}")
+    if mode == "sync":
+        t = _FakeSyncTransport(reply)
+        static = KeyCredentialPolicy(KeyCredential("k-static"), "X-Static-Key")
+        kwargs = merge_config(defaults, transport=t, auth=static)
+        core = ServiceCore(**kwargs, auth_registry=_sync_registry())
+        core.execute(_op(), OperationInput()).close()
+        core.execute(
+            _op(auth=AuthDescriptor.of(AuthRequirement("opkey"))), OperationInput()
+        ).close()
+        core.execute(
+            _op(),
+            OperationInput(),
+            auth=KeyCredentialPolicy(KeyCredential("k-call"), "X-Call-Key"),
+        ).close()
+        assert getattr(static, "next", None) is None
+        seen = t.seen
+    else:
+        at = _FakeAsyncTransport(reply)
+        astatic = _AsyncKeyPolicy("X-Static-Key", "k-static")
+        akwargs = merge_async_config(defaults, transport=at, auth=astatic)
+        acore = AsyncServiceCore(**akwargs, auth_registry=_async_registry())
+        await (await acore.execute(_op(), OperationInput())).close()
+        await (
+            await acore.execute(
+                _op(auth=AuthDescriptor.of(AuthRequirement("opkey"))), OperationInput()
+            )
+        ).close()
+        await (
+            await acore.execute(
+                _op(), OperationInput(), auth=_AsyncKeyPolicy("X-Call-Key", "k-call")
+            )
+        ).close()
+        assert getattr(astatic, "next", None) is None
+        seen = at.seen
+
+    assert seen[0].headers.get("X-Static-Key") == "k-static"
+    assert seen[1].headers.get("X-Op-Key") == "k-op"
+    assert "X-Static-Key" not in seen[1].headers
+    assert seen[2].headers.get("X-Call-Key") == "k-call"
+    assert "X-Static-Key" not in seen[2].headers
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_wrong_color_auth_policy_raises_type_error(mode: str) -> None:
+    reply = (200, _JSON, b"{}")
+    if mode == "sync":
+        t = _FakeSyncTransport(reply)
+        wrong_async = _AsyncKeyPolicy("X-Key", "v")
+        core = ServiceCore(
+            base_url=_BASE,
+            transport=t,
+            auth_registry=AuthRegistry((AuthScheme("bad", wrong_async),)),  # type: ignore[arg-type]
+        )
+        with pytest.raises(TypeError, match="AuthDescriptor or Policy"):
+            core.execute(_op(), OperationInput(), auth=wrong_async)  # type: ignore[call-overload]
+        with pytest.raises(TypeError, match="must be a Policy"):
+            core.execute(
+                _op(auth=AuthDescriptor.of(AuthRequirement("bad"))),
+                OperationInput(),
+            )
+    else:
+        at = _FakeAsyncTransport(reply)
+        wrong_sync = KeyCredentialPolicy(KeyCredential("v"), "X-Key")
+        acore = AsyncServiceCore(
+            base_url=_BASE,
+            transport=at,
+            auth_registry=AuthRegistry((AuthScheme("bad", wrong_sync),)),  # type: ignore[arg-type]
+        )
+        with pytest.raises(TypeError, match="AuthDescriptor or AsyncPolicy"):
+            await acore.execute(  # type: ignore[call-overload]
+                _op(), OperationInput(), auth=wrong_sync
+            )
+        with pytest.raises(TypeError, match="must be an AsyncPolicy"):
+            await acore.execute(
+                _op(auth=AuthDescriptor.of(AuthRequirement("bad"))),
+                OperationInput(),
+            )
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_concurrent_calls_share_bearer_cache_without_racing_next(mode: str) -> None:
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache = InMemoryTokenCache()
+    reply = (200, _JSON, b"{}")
+    if mode == "sync":
+        t = _FakeSyncTransport(reply)
+        cred = _CountingCred()
+        bearer = BearerTokenPolicy(cred, "scope-c", cache=cache)
+        core = ServiceCore(
+            base_url=_BASE,
+            transport=t,
+            auth=AuthDescriptor.of(AuthRequirement("bearer")),
+            auth_registry=AuthRegistry((AuthScheme("bearer", bearer),)),
+        )
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for resp in pool.map(lambda _: core.execute_request(_req()), range(16)):
+                resp.close()
+        assert getattr(bearer, "next", None) is None
+        seen, calls = t.seen, cred.calls
+    else:
+        at = _FakeAsyncTransport(reply)
+        acred = _AsyncCountingCred()
+        abearer = AsyncBearerTokenPolicy(acred, "scope-c", cache=cache)
+        acore = AsyncServiceCore(
+            base_url=_BASE,
+            transport=at,
+            auth=AuthDescriptor.of(AuthRequirement("bearer")),
+            auth_registry=AuthRegistry((AuthScheme("bearer", abearer),)),
+        )
+        responses = await asyncio.gather(*(acore.execute_request(_req()) for _ in range(16)))
+        for aresp in responses:
+            await aresp.close()
+        assert getattr(abearer, "next", None) is None
+        seen, calls = at.seen, acred.calls
+
+    assert calls == 1
+    assert len(seen) == 16
+    assert all(r.headers.get("Authorization") == "Bearer tok-1" for r in seen)

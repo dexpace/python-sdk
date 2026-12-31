@@ -23,16 +23,23 @@ if TYPE_CHECKING:
 class _AuthDispatchPolicy(Policy):
     """Apply the sync auth `Policy` parked in ``ctx.options["auth"]``.
 
-    Shallow-copies the resolved policy per call so its `.next` pointer can be
-    bound to this node's `.next` without mutating the policy stored in
-    `AuthRegistry` (keeping concurrent calls isolated and token caches shared).
+    Falls back to an optional static ``default`` policy when the call resolved
+    no per-call/operation policy. Shallow-copies the active policy per call so
+    its `.next` pointer can be bound to this node's `.next` without mutating
+    the policy stored in `AuthRegistry` or on this dispatcher (keeping
+    concurrent calls isolated and token caches shared).
     """
 
     STAGE: ClassVar[Literal[Stage.AUTH]] = Stage.AUTH
-    __slots__ = ()
+    __slots__ = ("_default",)
+
+    def __init__(self, default: Policy | None = None) -> None:
+        self._default = default
 
     def send(self, request: Request, ctx: PipelineContext) -> Response:
         policy = ctx.options.get(AUTH_OPTION_KEY)
+        if policy is None:
+            policy = self._default
         if policy is None:
             return self.next.send(request, ctx)
         if not isinstance(policy, Policy):
@@ -48,10 +55,15 @@ class _AsyncAuthDispatchPolicy(AsyncPolicy):
     """Async twin of `_AuthDispatchPolicy`."""
 
     STAGE: ClassVar[Literal[Stage.AUTH]] = Stage.AUTH
-    __slots__ = ()
+    __slots__ = ("_default",)
+
+    def __init__(self, default: AsyncPolicy | None = None) -> None:
+        self._default = default
 
     async def send(self, request: Request, ctx: PipelineContext) -> AsyncResponse:
         policy = ctx.options.get(AUTH_OPTION_KEY)
+        if policy is None:
+            policy = self._default
         if policy is None:
             return await self.next.send(request, ctx)
         if not isinstance(policy, AsyncPolicy):
