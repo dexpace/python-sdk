@@ -141,6 +141,16 @@ Changed).
   `asyncio_http_client`). Both now raise a `ServiceResponseError` worded
   `Invalid status code: …` for a status outside 100–599, matching the other
   adapters.
+- **Paginator template requests** (`pagination.paginator`,
+  `pagination.strategy`). `Paginator` and `AsyncPaginator` now pass the
+  unstamped request they sent — rather than the post-pipeline `response.request`
+  — to `_decode_for` and `PaginationStrategy.parse`, so multi-page walks no
+  longer reuse page 1's `Idempotency-Key` on `POST` searches, duplicate
+  `User-Agent` on every page, or copy policy-stamped headers onto the next
+  page's request. `LinkHeaderStrategy` continues to resolve relative `Link`
+  targets against the answering post-redirect URL (`response.request.url`,
+  falling back to `template_request.url`) while inheriting method, headers, and
+  body from the unstamped template request.
 
 ### Verified
 

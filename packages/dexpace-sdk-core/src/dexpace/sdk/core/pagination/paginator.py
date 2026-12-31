@@ -296,7 +296,7 @@ class Paginator[T]:
         while request is not None:
             if self._max_pages is not None and count >= self._max_pages:
                 return
-            page = self._parse(self._send(request))
+            page = self._parse(self._send(request), request)
             count += 1
             yield page
             request = page.next_request
@@ -323,18 +323,21 @@ class Paginator[T]:
         self._page_view_taken = True
         return _PageView(self._pages())
 
-    def _parse(self, response: Response) -> Page[T]:
+    def _parse(self, response: Response, template_request: Request) -> Page[T]:
         """Decode and parse ``response`` into a `Page`, closing it on failure.
 
         On success the page owns the response and closes it later. On any
         failure reading, decoding, or parsing, the response — which never became
         a page — is closed inline, with the parse error kept primary and any
         close-time error suppressed onto its ``__context__``.
+        ``template_request`` is the unstamped request the paginator sent (before
+        pipeline policies ran), so policy-stamped headers are not copied onto
+        the next page's request.
         """
         try:
             raw = response.body.string() if response.body is not None else None
-            payload = _decode_for(raw, response.request)
-            return self._strategy.parse(response, payload, response.request)
+            payload = _decode_for(raw, template_request)
+            return self._strategy.parse(response, payload, template_request)
         except BaseException as parse_error:
             _close_suppressing(response, parse_error)
             raise
@@ -483,7 +486,7 @@ class AsyncPaginator[T]:
         while request is not None:
             if self._max_pages is not None and count >= self._max_pages:
                 return
-            page = await self._aparse(await self._send(request))
+            page = await self._aparse(await self._send(request), request)
             count += 1
             yield page
             request = page.next_request
@@ -512,7 +515,7 @@ class AsyncPaginator[T]:
         self._page_view_taken = True
         return _AsyncPageView(self._apages())
 
-    async def _aparse(self, response: AsyncResponse) -> Page[T]:
+    async def _aparse(self, response: AsyncResponse, template_request: Request) -> Page[T]:
         """Decode and parse ``response`` into a `Page`, closing it on failure.
 
         On success the page owns the response and closes it later. On any
@@ -521,11 +524,14 @@ class AsyncPaginator[T]:
         inline, with the primary error kept primary and any ordinary close-time
         error suppressed onto its ``__context__``. The shielded close releases
         the transport handle even while a cancellation unwinds.
+        ``template_request`` is the unstamped request the paginator sent (before
+        pipeline policies ran), so policy-stamped headers are not copied onto
+        the next page's request.
         """
         try:
             raw = await response.body.string() if response.body is not None else None
-            payload = _decode_for(raw, response.request)
-            return self._strategy.parse(response, payload, response.request)
+            payload = _decode_for(raw, template_request)
+            return self._strategy.parse(response, payload, template_request)
         except BaseException as parse_error:
             await _aclose_suppressing(response, parse_error)
             raise

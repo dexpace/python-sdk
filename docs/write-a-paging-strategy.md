@@ -34,8 +34,10 @@ def parse(
   say); its body is already decoded into `payload`.
 - `payload` is the decoded body — usually a `dict` or `list`, or `None` for an
   empty body.
-- `template_request` is the request that produced this page; you derive the next
-  page's request from it so the auth headers, path, and method survive.
+- `template_request` is the unstamped request the paginator sent for this page
+  (before pipeline policies ran); you derive the next page's request from it so
+  caller-supplied headers, path, method, and body survive without carrying over
+  policy-stamped headers.
 
 A `Page` carries `items`, a `next_request` (`None` at the end of the sequence),
 an optional `prev_request`, and `raw` (the originating response, kept so the
@@ -100,7 +102,9 @@ from-scratch `parse` only when your API fits none of these.
   unparseable next target ends the walk by returning `None` rather than raising —
   one bad value must not abort a walk that has already yielded good pages.
 - **`Link` following (PAGINATION-06)**, if your convention is header-driven:
-  resolve a relative target against the template URL, and fold a multi-line
+  resolve a relative target against the answering response's URL
+  (`response.request.url` via `getattr(response, "request", None)` when
+  present, falling back to `template_request.url`), and fold a multi-line
   `Link` header before parsing.
 - **Carry `raw`.** Pass the originating response through as `Page(raw=...)` so
   the paginator can close the underlying connection.
