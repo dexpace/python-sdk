@@ -22,7 +22,12 @@ import random
 import threading
 from typing import TYPE_CHECKING, cast
 
-from ...errors import HttpResponseError, ServiceRequestError, ServiceResponseError
+from ...errors import (
+    HttpResponseError,
+    ServiceRequestError,
+    ServiceResponseError,
+    StreamingError,
+)
 from ...pipeline.dispatch import (
     AsyncPipelineLike,
     SendAsync,
@@ -32,6 +37,7 @@ from ...pipeline.dispatch import (
 from ...util.clock import ASYNC_SYSTEM_CLOCK, SYSTEM_CLOCK, AsyncClock, Clock
 from ..context.dispatch_context import DispatchContext
 from ..response.async_response_body import _shielded_cleanup
+from ..response.status import Status
 from .parser import SseParser, parse_async_events
 
 if TYPE_CHECKING:
@@ -50,15 +56,36 @@ _LAST_EVENT_ID: str = "Last-Event-ID"
 _DEFAULT_RETRY_SECONDS: float = 3.0
 _DEFAULT_MAX_BACKOFF: float = 30.0
 _DEFAULT_JITTER: float = 0.1
+_SSE_MEDIA_TYPE: str = "text/event-stream"
 
 #: Transient failures that trigger a reconnect rather than propagating. A
 #: clean end-of-stream reconnects too (handled separately); anything outside
-#: this set — including ``CancelledError`` and ``HttpResponseError`` — is fatal.
+#: this set — including ``CancelledError``, ``HttpResponseError``, and
+#: ``StreamingError`` — is fatal.
 _TRANSIENT: tuple[type[BaseException], ...] = (
     ServiceRequestError,
     ServiceResponseError,
     OSError,
 )
+
+
+def _validate_event_stream_content_type(response: Response | AsyncResponse) -> None:
+    """Reject a non-204 success response whose media type is not ``text/event-stream``."""
+    header = response.headers.get("Content-Type")
+    if header is not None:
+        essence = header.split(";", 1)[0].strip().lower()
+        if essence != _SSE_MEDIA_TYPE:
+            raise StreamingError(
+                f"Expected Content-Type '{_SSE_MEDIA_TYPE}' for SSE response, got {header!r}"
+            )
+        return
+    body = response.body
+    media_type = body.media_type() if body is not None else None
+    if media_type is not None and f"{media_type.type}/{media_type.subtype}" != _SSE_MEDIA_TYPE:
+        raise StreamingError(
+            f"Expected Content-Type '{_SSE_MEDIA_TYPE}' for SSE response, "
+            f"got '{media_type.type}/{media_type.subtype}'"
+        )
 
 
 def _resume_request(initial: Request, last_event_id: str | None) -> Request:
@@ -131,6 +158,7 @@ class SseConnection:
         "_max_backoff",
         "_max_reconnects",
         "_rand",
+        "_reconnect",
         "_response",
         "_retry_base",
         "_send",
@@ -149,6 +177,7 @@ class SseConnection:
         clock: Clock = SYSTEM_CLOCK,
         rand: random.Random | None = None,
         dispatch_factory: Callable[[], DispatchContext] | None = None,
+        reconnect: bool = True,
     ) -> None:
         self._initial = initial_request
         self._last_event_id = last_event_id
@@ -159,6 +188,7 @@ class SseConnection:
         self._clock = clock
         self._rand = rand if rand is not None else random.Random()
         self._dispatch_factory = dispatch_factory or DispatchContext.noop
+        self._reconnect = reconnect
         self._response: Response | None = None
         # The close-once flag is guarded by an explicit lock rather than relying
         # on the GIL, so cross-thread ``close`` stays race-free on free-threaded
@@ -274,7 +304,15 @@ class SseConnection:
         try:
             while True:
                 response = self._connect(_resume_request(self._initial, self._last_event_id))
+                if response.status == Status.NO_CONTENT:
+                    self._release_reporting()
+                    return
                 progressed, error = yield from self._stream(response)
+                if not self._reconnect:
+                    if error is not None:
+                        raise error
+                    self._release_reporting()
+                    return
                 if error is not None:
                     last_error = error
                 self._release_reporting()
@@ -305,6 +343,8 @@ class SseConnection:
         if not response.status.is_success:
             self._release()
             raise HttpResponseError(response=response)
+        if response.status != Status.NO_CONTENT:
+            _validate_event_stream_content_type(response)
         return response
 
     def _stream(
@@ -387,6 +427,7 @@ class AsyncSseConnection:
         "_max_backoff",
         "_max_reconnects",
         "_rand",
+        "_reconnect",
         "_response",
         "_retry_base",
         "_send",
@@ -405,6 +446,7 @@ class AsyncSseConnection:
         clock: AsyncClock = ASYNC_SYSTEM_CLOCK,
         rand: random.Random | None = None,
         dispatch_factory: Callable[[], DispatchContext] | None = None,
+        reconnect: bool = True,
     ) -> None:
         self._initial = initial_request
         self._last_event_id = last_event_id
@@ -415,6 +457,7 @@ class AsyncSseConnection:
         self._clock = clock
         self._rand = rand if rand is not None else random.Random()
         self._dispatch_factory = dispatch_factory or DispatchContext.noop
+        self._reconnect = reconnect
         self._response: AsyncResponse | None = None
         # The close-once flag is guarded by an explicit lock, not the GIL, so
         # the slot read-and-clear stays race-free on free-threaded CPython even
@@ -525,6 +568,9 @@ class AsyncSseConnection:
         try:
             while True:
                 response = await self._connect(_resume_request(self._initial, self._last_event_id))
+                if response.status == Status.NO_CONTENT:
+                    await self._arelease_reporting()
+                    return
                 progressed = False
                 body = response.body
                 if body is None:
@@ -540,11 +586,13 @@ class AsyncSseConnection:
                             progressed = True
                             yield event
                 except _TRANSIENT as exc:
+                    if not self._reconnect:
+                        raise
                     last_error = exc
                 if stream.retry is not None:
                     self._retry_base = stream.retry / 1000.0
                 await self._arelease_reporting()
-                if self._is_closed():
+                if not self._reconnect or self._is_closed():
                     return
                 if progressed:
                     failures = 0
@@ -570,6 +618,8 @@ class AsyncSseConnection:
         if not response.status.is_success:
             await self._arelease()
             raise HttpResponseError(response=response)
+        if response.status != Status.NO_CONTENT:
+            _validate_event_stream_content_type(response)
         return response
 
 

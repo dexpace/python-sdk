@@ -95,7 +95,7 @@
           "bases": [],
           "methods": {
             "aclose": "async aclose(self) -> None",
-            "events": "events(self, op: Operation, input: OperationInput, mapper: SseMapper[T], *, auth: AuthDescriptor | AsyncPolicy | None, **call_options: Any) -> AsyncTypedSseConnection[T]",
+            "events": "events(self, op: Operation, input: OperationInput, mapper: SseMapper[T], *, reconnect: bool, auth: AuthDescriptor | AsyncPolicy | None, **call_options: Any) -> AsyncTypedSseConnection[T]",
             "execute": "async execute(self, op: Operation, input: OperationInput, *, response_type: _Witness[Any] | None, handler: AsyncResponseHandler | None, auth: AuthDescriptor | AsyncPolicy | None, **call_options: Any) -> Any",
             "execute_request": "async execute_request(self, request: Request, *, response_type: _Witness[Any] | None, handler: AsyncResponseHandler | None, auth: AuthDescriptor | AsyncPolicy | None, **call_options: Any) -> Any",
             "paginate": "paginate(self, op: Operation, input: OperationInput, strategy: PaginationStrategy[T], *, max_pages: int | None, auth: AuthDescriptor | AsyncPolicy | None, **call_options: Any) -> AsyncPaginator[T]"
@@ -162,7 +162,7 @@
           "bases": [],
           "methods": {
             "close": "close(self) -> None",
-            "events": "events(self, op: Operation, input: OperationInput, mapper: SseMapper[T], *, auth: AuthDescriptor | Policy | None, **call_options: Any) -> TypedSseConnection[T]",
+            "events": "events(self, op: Operation, input: OperationInput, mapper: SseMapper[T], *, reconnect: bool, auth: AuthDescriptor | Policy | None, **call_options: Any) -> TypedSseConnection[T]",
             "execute": "execute(self, op: Operation, input: OperationInput, *, response_type: _Witness[Any] | None, handler: ResponseHandler | None, auth: AuthDescriptor | Policy | None, **call_options: Any) -> Any",
             "execute_request": "execute_request(self, request: Request, *, response_type: _Witness[Any] | None, handler: ResponseHandler | None, auth: AuthDescriptor | Policy | None, **call_options: Any) -> Any",
             "paginate": "paginate(self, op: Operation, input: OperationInput, strategy: PaginationStrategy[T], *, max_pages: int | None, auth: AuthDescriptor | Policy | None, **call_options: Any) -> Paginator[T]"

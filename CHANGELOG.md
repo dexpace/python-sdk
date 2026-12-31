@@ -110,6 +110,15 @@ Changed).
 
 ### Fixed
 
+- **SSE reconnect defaults, 204 termination, and `Content-Type` validation**
+  (`http.sse.connection`, `codegen.service_core`, `codegen.async_service_core`).
+  Added `reconnect: bool` to `SseConnection` / `AsyncSseConnection` (defaulting
+  to `True` for direct EventSource callers) and to `ServiceCore.events` /
+  `AsyncServiceCore.events` (defaulting to `False`, so streaming POST endpoints
+  end cleanly on EOF instead of re-sending indefinitely; `reconnect=True` on a
+  request with a body raises `ValueError`). Both SSE connection classes now
+  stop cleanly without reconnecting on `204 No Content` and fail permanently
+  with `StreamingError` on non-`text/event-stream` `2xx` responses.
 - **SSE parsing** (`http.sse.parser`) now strips a leading UTF-8 byte-order mark
   and cleans up the async stream deterministically on cancellation or exit.
 - **Digest auth** (`http.auth.digest`) honours the server-advertised charset
