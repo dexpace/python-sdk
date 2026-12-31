@@ -754,3 +754,38 @@ async def test_sse_events_arrive_incrementally(with_length: bool) -> None:
         ack.set()
         with pytest.raises(StopAsyncIteration):
             await anext(gen)
+
+
+@pytest.mark.parametrize(
+    ("method", "status_line"),
+    [
+        (Method.HEAD, b"HTTP/1.1 200 OK"),
+        (Method.GET, b"HTTP/1.1 204 No Content"),
+        (Method.GET, b"HTTP/1.1 304 Not Modified"),
+    ],
+)
+async def test_bodyless_responses_with_content_length_return_empty_body(
+    method: Method,
+    status_line: bytes,
+) -> None:
+    """HEAD, 204, and 304 responses carry no wire body even with Content-Length."""
+
+    async def bodyless(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await _read_request_head(reader)
+        writer.write(status_line + b"\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    gen = _serve(bodyless)
+    base = await anext(gen)
+    try:
+        async with (
+            AsyncioHttpClient(timeout=2.0) as client,
+            await client.execute(Request(method=method, url=Url.parse(f"{base}/"))) as response,
+        ):
+            assert response.headers.get("content-length") == "1000"
+            assert response.body is not None
+            assert await response.body.bytes() == b""
+    finally:
+        with pytest.raises(StopAsyncIteration):
+            await anext(gen)

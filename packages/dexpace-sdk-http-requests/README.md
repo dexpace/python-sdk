@@ -5,8 +5,8 @@ Synchronous HTTP transport for
 the [`requests`](https://pypi.org/project/requests/) library.
 
 `RequestsHttpClient` implements the `HttpClient` Protocol from `core` and
-wraps a `requests.Session`. Responses stream via `Response.iter_content`
-(`stream=True`), exposed to callers as a `ResponseBody`.
+wraps a `requests.Session`. Responses stream incrementally (`stream=True`),
+exposed to callers as a `ResponseBody`.
 
 Request bodies are framed so the wire request carries exactly one framing
 header. A replayable body with a known length (for example `from_bytes` or

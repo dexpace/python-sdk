@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import threading
 from typing import TYPE_CHECKING
 
 import pytest
@@ -31,6 +32,7 @@ from dexpace.sdk.core.http.common import Url
 from dexpace.sdk.core.http.common.media_type import MediaType
 from dexpace.sdk.core.http.request import Method, Request, RequestBody
 from dexpace.sdk.core.http.response import AsyncResponse, Status
+from dexpace.sdk.core.http.sse import AsyncSseConnection
 
 if TYPE_CHECKING:
     from .harness import AsyncTransportHarness
@@ -271,10 +273,6 @@ async def test_streamed_events_arrive_incrementally(async_harness: AsyncTranspor
     """Server waits for event 1 to be received before sending event 2 (#151)."""
     if not async_harness.supports_streaming:
         pytest.skip("harness cannot produce a streamed response body")
-    import threading
-
-    from dexpace.sdk.core.http.sse import AsyncSseConnection
-
     chunk_ack = threading.Event()
     async_harness.expect_response(
         200,

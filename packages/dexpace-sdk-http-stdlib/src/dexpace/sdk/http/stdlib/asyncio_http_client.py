@@ -288,26 +288,9 @@ class AsyncioHttpClient:
             raise ServiceResponseError(
                 "Transfer-Encoding: chunked responses are not supported by this transport"
             )
-        content_length = _content_length(headers)
-        media_type = _inbound_media_type(headers)
-        if content_length == 0:
-            body = AsyncResponseBody.from_bytes(b"", media_type=media_type)
-            handed_off = False
-        else:
-            stream = _AsyncioStreamAdapter(
-                reader,
-                writer,
-                content_length=content_length,
-                timeout=timeout,
-                host=host,
-                port=port,
-            )
-            body = AsyncResponseBody.from_async_stream(
-                stream,
-                content_length=-1 if content_length is None else content_length,
-                media_type=media_type,
-            )
-            handed_off = True
+        body, handed_off = _build_response_body(
+            reader, writer, request, status, headers, host, port, timeout
+        )
         response = AsyncResponse(
             request=request,
             protocol=protocol,
@@ -365,6 +348,43 @@ def _inbound_media_type(headers: Headers) -> MediaType | None:
         return MediaType.parse(raw)
     except ValueError:
         return None
+
+
+def _is_bodyless_response(request: Request, status: Status) -> bool:
+    """Return whether RFC 9112 §6.3 forbids a message body for this exchange."""
+    code = int(status)
+    return str(request.method).upper() == "HEAD" or 100 <= code < 200 or code in (204, 304)
+
+
+def _build_response_body(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    request: Request,
+    status: Status,
+    headers: Headers,
+    host: str,
+    port: int,
+    timeout: float,
+) -> tuple[AsyncResponseBody, bool]:
+    """Construct the response body and report whether connection ownership transferred."""
+    content_length = _content_length(headers)
+    media_type = _inbound_media_type(headers)
+    if content_length == 0 or _is_bodyless_response(request, status):
+        return AsyncResponseBody.from_bytes(b"", media_type=media_type), False
+    stream = _AsyncioStreamAdapter(
+        reader,
+        writer,
+        content_length=content_length,
+        timeout=timeout,
+        host=host,
+        port=port,
+    )
+    body = AsyncResponseBody.from_async_stream(
+        stream,
+        content_length=-1 if content_length is None else content_length,
+        media_type=media_type,
+    )
+    return body, True
 
 
 def _split_url(url: Url) -> tuple[str, int, bool, str]:
