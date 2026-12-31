@@ -41,6 +41,7 @@ from dexpace.sdk.core.errors import (
 from dexpace.sdk.core.http.common import http_header_name
 from dexpace.sdk.core.http.common.headers import Headers
 from dexpace.sdk.core.http.common.protocol import Protocol
+from dexpace.sdk.core.http.request.request_body import _iter_body_chunks, _verify_empty_body
 from dexpace.sdk.core.http.response.async_response import AsyncResponse
 from dexpace.sdk.core.http.response.async_response_body import AsyncResponseBody
 from dexpace.sdk.core.http.response.status import Status
@@ -101,7 +102,8 @@ class AiohttpHttpClient:
             if self.timeout is not None
             else None
         )
-        data = _payload(request.body)
+        body_errors: list[ValueError] = []
+        data = await _prepare_payload(request.body, body_errors)
         framed_headers = _with_content_type(_frame_length(request), request.body)
         headers = _request_headers(framed_headers)
         try:
@@ -127,6 +129,8 @@ class AiohttpHttpClient:
         except aiohttp.ClientResponseError as err:
             raise ServiceResponseError(f"Response error: {err}", error=err) from err
         except aiohttp.ClientError as err:
+            if body_errors and err.__cause__ is body_errors[0]:
+                raise body_errors[0] from None
             raise ServiceRequestError(f"Transport error: {err}", error=err) from err
         try:
             return _wrap_response(request, aio_response)
@@ -231,19 +235,41 @@ def _request_headers(headers: Headers) -> list[tuple[str, str]]:
     return out
 
 
-def _payload(body: RequestBody | None) -> AsyncIterator[bytes] | None:
+async def _prepare_payload(
+    body: RequestBody | None,
+    body_errors: list[ValueError],
+) -> AsyncIterator[bytes] | None:
     """Adapt a sync ``RequestBody`` to an async iterator for aiohttp.
 
     aiohttp accepts async iterables for streaming uploads. We wrap
-    ``iter_bytes(8192)`` so chunks are yielded one at a time without
-    pre-buffering the full payload.
+    ``_iter_body_chunks`` so chunks are yielded one at a time without
+    pre-buffering the full payload while verifying the byte count matches
+    ``body.content_length()``. A body declaring zero length is verified
+    eagerly before headers hit the wire so an early server response cannot
+    race the length check.
+
+    Args:
+        body: The outgoing request body, or ``None``.
+        body_errors: Single-element collector capturing any length-mismatch
+            ``ValueError`` so ``execute`` can re-raise it directly if aiohttp
+            wraps it in ``ClientConnectionError``.
+
+    Returns:
+        An async chunk iterator, or ``None`` for a body-less or verified
+        zero-length request.
     """
     if body is None:
         return None
-    return _aiter_body(body)
+    if body.content_length() == 0:
+        await asyncio.to_thread(_verify_empty_body, body, _UPLOAD_CHUNK)
+        return None
+    return _aiter_body(body, body_errors)
 
 
-async def _aiter_body(body: RequestBody) -> AsyncIterator[bytes]:
+async def _aiter_body(
+    body: RequestBody,
+    body_errors: list[ValueError],
+) -> AsyncIterator[bytes]:
     """Yield a sync body's chunks without blocking the event loop.
 
     ``RequestBody.iter_bytes`` is synchronous, and for file/stream-backed
@@ -252,17 +278,22 @@ async def _aiter_body(body: RequestBody) -> AsyncIterator[bytes]:
 
     Args:
         body: The request body to stream.
+        body_errors: Collector receiving any length-mismatch ``ValueError``.
 
     Yields:
         Successive non-empty payload chunks.
     """
-    iterator = await asyncio.to_thread(body.iter_bytes, _UPLOAD_CHUNK)
-    while True:
-        chunk = await asyncio.to_thread(_next_chunk, iterator)
-        if chunk is None:
-            return
-        if chunk:
-            yield chunk
+    try:
+        iterator = await asyncio.to_thread(_iter_body_chunks, body, _UPLOAD_CHUNK)
+        while True:
+            chunk = await asyncio.to_thread(_next_chunk, iterator)
+            if chunk is None:
+                return
+            if chunk:
+                yield chunk
+    except ValueError as err:
+        body_errors.append(err)
+        raise
 
 
 def _next_chunk(iterator: Iterator[bytes]) -> bytes | None:

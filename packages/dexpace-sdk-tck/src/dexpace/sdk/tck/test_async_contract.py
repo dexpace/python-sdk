@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import io
 import logging
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
 import pytest
@@ -175,6 +177,74 @@ async def test_single_use_body_written_exactly_once(
     assert async_harness.sent_requests()[0].body == b"chunk-1;chunk-2"
     with pytest.raises(RuntimeError):
         list(body.iter_bytes())
+
+
+@pytest.mark.parametrize(
+    "make_body",
+    [
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"hello"), content_length=3),
+            id="stream-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([b"he", b"llo"], content_length=3),
+            id="iter-multi-chunk-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([b"hel", b"lo"], content_length=3),
+            id="iter-boundary-split-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"x"), content_length=0),
+            id="stream-zero-declared-nonempty",
+        ),
+        pytest.param(
+            lambda: _DeclaredBody([b"he", b"llo"], declared=3),
+            id="custom-subclass-overflow",
+        ),
+    ],
+)
+async def test_body_longer_than_declared_length_is_rejected(
+    async_harness: AsyncTransportHarness,
+    make_body: Callable[[], RequestBody],
+) -> None:
+    # A body yielding more bytes than its declared content_length must fail
+    # loudly rather than truncating silently or corrupting a pooled connection.
+    async_harness.expect_response(200)
+    with pytest.raises(ValueError, match="declared"):
+        await async_harness.new_async_client().execute(_post(make_body()))
+
+
+@pytest.mark.parametrize(
+    "make_body",
+    [
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"hi"), content_length=5),
+            id="stream-short",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([b"h", b"i"], content_length=5),
+            id="iter-short",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([], content_length=5),
+            id="iter-empty-short",
+        ),
+        pytest.param(
+            lambda: _DeclaredBody([b"hi"], declared=5),
+            id="custom-subclass-short",
+        ),
+    ],
+)
+async def test_body_shorter_than_declared_length_is_rejected(
+    async_harness: AsyncTransportHarness,
+    make_body: Callable[[], RequestBody],
+) -> None:
+    # A body yielding fewer bytes than its declared content_length must fail
+    # loudly rather than hanging or silently succeeding.
+    async_harness.expect_response(200)
+    with pytest.raises(ValueError, match="bytes"):
+        await async_harness.new_async_client().execute(_post(make_body()))
 
 
 # --------------------------------------------------------------------------- #
@@ -341,3 +411,21 @@ async def test_unsupported_proxy_feature_is_discoverable(
     )
     unsupported = async_harness.unsupported_proxy_features(client)
     assert "scheme:socks5" in unsupported
+
+
+class _DeclaredBody(RequestBody):
+    """Custom ``RequestBody`` subclass declaring a fixed length for transport checks."""
+
+    def __init__(self, chunks: list[bytes], *, declared: int) -> None:
+        self._chunks = chunks
+        self._declared = declared
+
+    def media_type(self) -> MediaType | None:
+        return None
+
+    def content_length(self) -> int:
+        return self._declared
+
+    def iter_bytes(self, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+        del chunk_size
+        yield from self._chunks

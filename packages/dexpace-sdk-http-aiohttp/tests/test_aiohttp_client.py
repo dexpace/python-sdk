@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
+import io
+from collections.abc import AsyncIterator, Callable, Iterator
 
 import aiohttp
 import pytest
@@ -549,3 +550,79 @@ async def test_content_encoding_drops_misleading_content_length(base_url: str) -
             assert response.body.content_length() == -1
             payload = await response.body.bytes()
             assert payload == b"decompressed-payload" * 64
+
+
+# ------------------------------------------------ declared content-length guard
+
+
+class _CustomDeclaredBody(RequestBody):
+    """Custom ``RequestBody`` subclass declaring a fixed length for wire tests."""
+
+    def __init__(self, chunks: list[bytes], *, declared: int) -> None:
+        self._chunks = chunks
+        self._declared = declared
+
+    def media_type(self) -> None:
+        return None
+
+    def content_length(self) -> int:
+        return self._declared
+
+    def iter_bytes(self, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+        del chunk_size
+        yield from self._chunks
+
+
+@pytest.mark.parametrize(
+    "make_body",
+    [
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"hello"), content_length=3),
+            id="single-chunk-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([b"he", b"llo"], content_length=3),
+            id="multi-chunk-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([b"hel", b"lo"], content_length=3),
+            id="boundary-split-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"x"), content_length=0),
+            id="zero-declared-nonempty",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"hi"), content_length=5),
+            id="too-short",
+        ),
+        pytest.param(
+            lambda: _CustomDeclaredBody([b"he", b"llo"], declared=3),
+            id="custom-overflow",
+        ),
+        pytest.param(
+            lambda: _CustomDeclaredBody([b"hi"], declared=5),
+            id="custom-too-short",
+        ),
+    ],
+)
+async def test_mismatched_declared_body_fails_loudly_and_pool_stays_clean(
+    base_url: str,
+    make_body: Callable[[], RequestBody],
+) -> None:
+    """Issue #176: aiohttp must reject mismatched bodies instead of truncating, and keep the pool clean."""
+    ok_url = Url.parse(f"{base_url}/ok")
+    echo_url = Url.parse(f"{base_url}/echo")
+    async with AiohttpHttpClient(timeout=2.0) as client:
+        async with await client.execute(Request(method=Method.GET, url=ok_url)) as warm:
+            assert warm.status is Status.OK
+            assert warm.body is not None
+            assert '"ok"' in await warm.body.string()
+
+        with pytest.raises(ValueError):
+            await client.execute(Request(method=Method.POST, url=echo_url, body=make_body()))
+
+        async with await client.execute(Request(method=Method.GET, url=ok_url)) as follow_up:
+            assert follow_up.status is Status.OK
+            assert follow_up.body is not None
+            assert '"ok"' in await follow_up.body.string()

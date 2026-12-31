@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterable, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
 from typing import Final, Protocol, runtime_checkable
 
 from .._once_guard import _OnceGuard
@@ -205,9 +205,12 @@ class _AsyncIterBody(AsyncRequestBody):
         _check_chunk_size(chunk_size)
         del chunk_size  # the source iterable chooses its own chunk boundaries
         self._once.claim(_ITER_SINGLE_USE_MSG)
-        return self._aiter()
+        chunks = self._aiter()
+        if self._length >= 0:
+            return _async_exact_length(chunks, self._length)
+        return chunks
 
-    async def _aiter(self) -> AsyncIterator[bytes]:
+    async def _aiter(self) -> AsyncGenerator[bytes, None]:
         async for chunk in self._chunks:
             yield chunk
 
@@ -251,9 +254,12 @@ class _AsyncStreamBody(AsyncRequestBody):
     def aiter_bytes(self, chunk_size: int = 64 * 1024) -> AsyncIterator[bytes]:
         _check_chunk_size(chunk_size)
         self._once.claim(_STREAM_SINGLE_USE_MSG)
-        return self._aiter(chunk_size)
+        chunks = self._aiter(chunk_size)
+        if self._length >= 0:
+            return _async_exact_length(chunks, self._length)
+        return chunks
 
-    async def _aiter(self, chunk_size: int) -> AsyncIterator[bytes]:
+    async def _aiter(self, chunk_size: int) -> AsyncGenerator[bytes, None]:
         try:
             while True:
                 chunk = await self._stream.read(chunk_size)
@@ -262,6 +268,47 @@ class _AsyncStreamBody(AsyncRequestBody):
                 yield chunk
         finally:
             await _shielded_cleanup(self._stream.close())
+
+
+async def _async_exact_length(
+    chunks: AsyncGenerator[bytes, None],
+    declared: int,
+) -> AsyncIterator[bytes]:
+    """Verify that an async generator yields exactly ``declared`` bytes.
+
+    Async twin of `_exact_length` — rejects overflowing chunks before yielding,
+    verifies EOF before yielding the final boundary chunk, and shields
+    ``chunks.aclose()`` on exit so stream teardown survives cancellation.
+
+    Args:
+        chunks: Source async generator of ``bytes`` chunks.
+        declared: Non-negative expected total byte count.
+
+    Yields:
+        Non-empty chunks totalling ``declared`` bytes.
+
+    Raises:
+        ValueError: If ``chunks`` produces more or fewer than ``declared`` bytes.
+    """
+    sent = 0
+    try:
+        async for chunk in chunks:
+            if not chunk:
+                continue
+            sent += len(chunk)
+            if sent > declared:
+                raise ValueError(f"body produced more than the declared {declared} bytes")
+            if sent == declared:
+                async for extra in chunks:
+                    if extra:
+                        raise ValueError(f"body produced more than the declared {declared} bytes")
+                yield chunk
+                return
+            yield chunk
+    finally:
+        await _shielded_cleanup(chunks.aclose())
+    if sent != declared:
+        raise ValueError(f"body ended after {sent} of {declared} bytes")
 
 
 __all__ = ["AsyncRequestBody", "SupportsAsyncRead", "SupportsAsyncWrite"]

@@ -62,6 +62,7 @@ from dexpace.sdk.core.http.common.media_type import MediaType
 from dexpace.sdk.core.http.common.protocol import Protocol
 from dexpace.sdk.core.http.common.url import Url
 from dexpace.sdk.core.http.request.request import Request
+from dexpace.sdk.core.http.request.request_body import _iter_body_chunks
 from dexpace.sdk.core.http.response.async_response import AsyncResponse
 from dexpace.sdk.core.http.response.async_response_body import AsyncResponseBody
 from dexpace.sdk.core.http.response.status import Status
@@ -148,9 +149,16 @@ class AsyncioHttpClient:
             raise ServiceRequestError("AsyncioHttpClient is closed")
         timeout = request.timeout if request.timeout is not None else self.timeout
         host, port, secure, path = _split_url(request.url)
+        body_bytes = b""
+        if request.body is not None:
+            # Materialising the body iterates a possibly-blocking sync source
+            # (file / stream reads); run it off the event loop and before
+            # opening the socket so declared-length mismatches fail cleanly
+            # without being caught by the response-reading error handler.
+            body_bytes = await asyncio.to_thread(_drain_body, request.body)
         reader, writer = await self._open(host, port, secure, timeout)
         try:
-            await self._send(writer, request, host, port, secure, path)
+            await self._send(writer, request, body_bytes, host, port, secure, path)
             return await self._read(reader, request, timeout)
         except TimeoutError as err:
             # The connection was established (``_open`` already maps connect
@@ -223,17 +231,12 @@ class AsyncioHttpClient:
         self,
         writer: asyncio.StreamWriter,
         request: Request,
+        body_bytes: bytes,
         host: str,
         port: int,
         secure: bool,
         path: str,
     ) -> None:
-        body_bytes = b""
-        if request.body is not None:
-            # Materialising the body iterates a possibly-blocking sync source
-            # (file / stream reads); run it off the event loop so the loop is
-            # not stalled while the payload is gathered.
-            body_bytes = await asyncio.to_thread(_drain_body, request.body)
         headers = _resolve_content_type(request)
         if "host" not in headers:
             # Preserve a caller-supplied Host (virtual hosting); only derive
@@ -436,7 +439,7 @@ def _drain_body(body: RequestBody) -> bytes:
     Returns:
         The concatenated body bytes.
     """
-    return b"".join(body.iter_bytes())
+    return b"".join(_iter_body_chunks(body))
 
 
 def _is_chunked(headers: Headers) -> bool:

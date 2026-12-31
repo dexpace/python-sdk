@@ -361,3 +361,59 @@ class TestEagerIterBytesValidation:
         with pytest.raises(ValueError, match="chunk_size"):
             body.iter_bytes(0)
         assert b"".join(body.iter_bytes()) == b"payload"
+
+
+class TestDeclaredContentLengthEnforcement:
+    """``from_stream`` and ``from_iter`` enforce ``content_length`` when non-negative."""
+
+    def test_stream_longer_than_declared_raises_before_yielding_overflow_and_closes(self) -> None:
+        stream = BytesIO(b"hello")
+        body = RequestBody.from_stream(stream, content_length=3)
+        yielded: list[bytes] = []
+        with pytest.raises(ValueError, match="declared 3 bytes"):
+            for chunk in body.iter_bytes(chunk_size=2):
+                yielded.append(chunk)
+        # First chunk (2 bytes) was within budget; the overflowing chunk was
+        # rejected before being yielded, and the stream was closed immediately.
+        assert yielded == [b"he"]
+        assert stream.closed
+
+    def test_stream_single_chunk_overflow_yields_nothing(self) -> None:
+        stream = BytesIO(b"hello")
+        body = RequestBody.from_stream(stream, content_length=3)
+        yielded: list[bytes] = []
+        with pytest.raises(ValueError, match="declared 3 bytes"):
+            for chunk in body.iter_bytes():
+                yielded.append(chunk)
+        assert yielded == []
+        assert stream.closed
+
+    def test_iter_boundary_split_overflow_yields_nothing(self) -> None:
+        body = RequestBody.from_iter([b"hel", b"lo"], content_length=3)
+        yielded: list[bytes] = []
+        with pytest.raises(ValueError, match="declared 3 bytes"):
+            for chunk in body.iter_bytes():
+                yielded.append(chunk)
+        assert yielded == []
+
+    def test_stream_shorter_than_declared_raises_at_eof_and_closes(self) -> None:
+        stream = BytesIO(b"hi")
+        body = RequestBody.from_stream(stream, content_length=5)
+        with pytest.raises(ValueError, match="2 of 5 bytes"):
+            _drain(body)
+        assert stream.closed
+
+    def test_iter_shorter_than_declared_raises_at_eof(self) -> None:
+        body = RequestBody.from_iter([b"a", b"b"], content_length=5)
+        with pytest.raises(ValueError, match="2 of 5 bytes"):
+            _drain(body)
+
+    def test_zero_declared_length_accepts_empty_and_rejects_nonempty(self) -> None:
+        assert _drain(RequestBody.from_iter([b"", b""], content_length=0)) == b""
+        assert _drain(RequestBody.from_stream(BytesIO(b""), content_length=0)) == b""
+        with pytest.raises(ValueError, match="declared 0 bytes"):
+            _drain(RequestBody.from_iter([b"x"], content_length=0))
+
+    def test_exact_match_with_trailing_empty_chunks_succeeds(self) -> None:
+        body = RequestBody.from_iter([b"he", b"", b"l", b""], content_length=3)
+        assert _drain(body) == b"hel"

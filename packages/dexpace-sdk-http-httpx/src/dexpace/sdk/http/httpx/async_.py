@@ -39,7 +39,11 @@ from dexpace.sdk.core.http.common import http_header_name
 from dexpace.sdk.core.http.common.headers import Headers
 from dexpace.sdk.core.http.common.protocol import Protocol
 from dexpace.sdk.core.http.request.request import Request
-from dexpace.sdk.core.http.request.request_body import RequestBody
+from dexpace.sdk.core.http.request.request_body import (
+    RequestBody,
+    _iter_body_chunks,
+    _verify_empty_body,
+)
 from dexpace.sdk.core.http.response.async_response import AsyncResponse
 from dexpace.sdk.core.http.response.async_response_body import AsyncResponseBody
 from dexpace.sdk.core.http.response.status import Status
@@ -127,6 +131,8 @@ class AsyncHttpxHttpClient:
         """
         if self._closed:
             raise ServiceRequestError("AsyncHttpxHttpClient is closed")
+        if request.body is not None and request.body.content_length() == 0:
+            await asyncio.to_thread(_verify_empty_body, request.body, _DEFAULT_CHUNK_SIZE)
         httpx_request = self._build_request(request)
         try:
             # ``follow_redirects=False`` is pinned here explicitly rather than
@@ -166,7 +172,8 @@ class AsyncHttpxHttpClient:
         # thread rather than the event loop.
         content: Any = None
         if request.body is not None:
-            content = _sync_iter_to_async(request.body.iter_bytes(_DEFAULT_CHUNK_SIZE))
+            if request.body.content_length() != 0:
+                content = _sync_iter_to_async(_iter_body_chunks(request.body, _DEFAULT_CHUNK_SIZE))
             headers = _resolve_framing_headers(headers, request.body)
         else:
             headers = _strip_framing_headers(headers)

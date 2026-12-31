@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+import http.server
 import io
 import pathlib
 import socketserver
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import pytest
 import requests
@@ -934,3 +935,164 @@ def test_native_retries_are_disabled_behaviorally(
     with client, pytest.raises(ServiceRequestError):
         client.execute(request)
     assert server.hits == 1
+
+
+class _KeepAliveServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[http.server.BaseHTTPRequestHandler],
+    ) -> None:
+        super().__init__(server_address, handler_cls)
+        self.lock = threading.Lock()
+        self.errors: list[tuple[int, str]] = []
+        self.posts: list[bytes] = []
+        self.gets: int = 0
+
+
+class _KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _answer(self, payload: bytes = b"") -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if payload:
+            self.wfile.write(payload)
+
+    def do_GET(self) -> None:
+        server = self.server
+        assert isinstance(server, _KeepAliveServer)
+        with server.lock:
+            server.gets += 1
+        self._answer(b"ok")
+
+    def do_POST(self) -> None:
+        server = self.server
+        assert isinstance(server, _KeepAliveServer)
+        cl = int(self.headers.get("Content-Length", "0"))
+        self.connection.settimeout(0.5)
+        try:
+            data = self.rfile.read(cl) if cl else b""
+        except OSError:
+            self.close_connection = True
+            return
+        if len(data) != cl:
+            # Peer closed before sending the full declared body.
+            self.close_connection = True
+            return
+        with server.lock:
+            server.posts.append(data)
+        self._answer(data)
+
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        server = self.server
+        assert isinstance(server, _KeepAliveServer)
+        with server.lock:
+            server.errors.append((code, message or ""))
+        super().send_error(code, message, explain)
+
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+
+@pytest.fixture
+def keep_alive_server() -> Iterator[tuple[str, _KeepAliveServer]]:
+    """Start a real HTTP/1.1 keep-alive server recording requests and syntax errors."""
+    server = _KeepAliveServer(("127.0.0.1", 0), _KeepAliveHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}", server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class _CustomDeclaredBody(RequestBody):
+    """Custom ``RequestBody`` subclass declaring a fixed length for wire tests."""
+
+    def __init__(self, chunks: list[bytes], *, declared: int) -> None:
+        self._chunks = chunks
+        self._declared = declared
+
+    def media_type(self) -> MediaType | None:
+        return None
+
+    def content_length(self) -> int:
+        return self._declared
+
+    def iter_bytes(self, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+        del chunk_size
+        yield from self._chunks
+
+
+@pytest.mark.parametrize(
+    "make_body",
+    [
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"hello"), content_length=3),
+            id="single-chunk-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([b"he", b"llo"], content_length=3),
+            id="multi-chunk-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([b"hel", b"lo"], content_length=3),
+            id="boundary-split-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"x"), content_length=0),
+            id="zero-declared-nonempty",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"hi"), content_length=5),
+            id="too-short",
+        ),
+        pytest.param(
+            lambda: _CustomDeclaredBody([b"he", b"llo"], declared=3),
+            id="custom-overflow",
+        ),
+        pytest.param(
+            lambda: _CustomDeclaredBody([b"hi"], declared=5),
+            id="custom-too-short",
+        ),
+    ],
+)
+def test_mismatched_declared_body_fails_without_corrupting_keep_alive_pool(
+    keep_alive_server: tuple[str, _KeepAliveServer],
+    make_body: Callable[[], RequestBody],
+) -> None:
+    """Issue #176: overflowing/short bodies fail before leaking bytes onto the pooled socket."""
+    base_url, server = keep_alive_server
+    url = Url.parse(f"{base_url}/")
+    with RequestsHttpClient(timeout=2.0) as client:
+        # Warm the keep-alive connection pool with a clean GET first.
+        with client.execute(Request(method=Method.GET, url=url)) as warm:
+            assert warm.status is Status.OK
+            assert warm.body is not None
+            assert warm.body.bytes() == b"ok"
+
+        with pytest.raises(ValueError):
+            client.execute(Request(method=Method.POST, url=url, body=make_body()))
+
+        # An unrelated GET on the same pooled client must succeed cleanly with
+        # no smuggled/garbage bytes left on the connection.
+        with client.execute(Request(method=Method.GET, url=url)) as follow_up:
+            assert follow_up.status is Status.OK
+            assert follow_up.body is not None
+            assert follow_up.body.bytes() == b"ok"
+
+    assert server.errors == []
+    assert server.posts == []
+    assert server.gets == 2
