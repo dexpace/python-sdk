@@ -17,6 +17,7 @@ canary key nor its value ever appears in ``inspect.signature``, ``repr``, or
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import inspect
 import os
@@ -42,7 +43,7 @@ _CANARY_VALUE = "canary-secret-value-174"
 
 
 def _discover_sdk_modules() -> list[ModuleType]:
-    """Import every module across all five SDK distributions."""
+    """Import every installed module across all five SDK distributions."""
     modules: list[ModuleType] = []
     for dist, namespace in _DISTRIBUTIONS:
         src_root = _REPO_ROOT / "packages" / dist / "src"
@@ -51,7 +52,12 @@ def _discover_sdk_modules() -> list[ModuleType]:
         for py_file in sorted(src_root.rglob("*.py")):
             rel = py_file.relative_to(src_root)
             parts = rel.parent.parts if rel.name == "__init__.py" else rel.with_suffix("").parts
-            modules.append(importlib.import_module(".".join(parts)))
+            module_name = ".".join(parts)
+            try:
+                modules.append(importlib.import_module(module_name))
+            except ModuleNotFoundError:
+                if dist == "dexpace-sdk-core":
+                    raise
     return modules
 
 
@@ -98,7 +104,7 @@ def _sweep_class_members(
     needles: tuple[str, ...],
     seen: set[int],
 ) -> list[str]:
-    """Inspect a class's public methods and ``__init__`` for environment leaks."""
+    """Inspect a class's public methods, ``__init__``, and dataclass field defaults."""
     leaks: list[str] = []
     for attr_name in ("__init__", *(n for n in vars(cls) if not n.startswith("_"))):
         attr = getattr(cls, attr_name, None)
@@ -106,6 +112,12 @@ def _sweep_class_members(
             continue
         seen.add(id(attr))
         leaks.extend(_check_object_hygiene(f"{qualname}.{attr_name}", attr, needles))
+    if dataclasses.is_dataclass(cls):
+        for field_info in dataclasses.fields(cls):
+            if _contains_any(repr(field_info.default), needles):
+                leaks.append(f"{qualname}.{field_info.name}: dataclass default")
+            if _contains_any(repr(field_info.default_factory), needles):
+                leaks.append(f"{qualname}.{field_info.name}: dataclass default_factory")
     return leaks
 
 
