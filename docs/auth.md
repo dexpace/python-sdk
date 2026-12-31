@@ -30,7 +30,10 @@ Every credentialed policy enforces HTTPS on its stamping path by default:
 the credential is never fetched, read, or written onto a plaintext-HTTP
 request. Opt out per call with `ctx.options["enforce_https"] = False`. The
 guard runs only while the request stays on its original origin — a redirect
-to a foreign origin drops the credential entirely instead.
+to a foreign origin drops the credential entirely instead. Likewise,
+`Paginator` and `AsyncPaginator` pin each walk to the initial request's origin
+and refuse next-page URLs on other origins with `SdkError` (leaving
+`continuation_token` unset) unless explicitly opted in via `trusted_origins`.
 
 `BearerTokenPolicy`:
 

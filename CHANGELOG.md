@@ -151,6 +151,15 @@ Changed).
   targets against the answering post-redirect URL (`response.request.url`,
   falling back to `template_request.url`) while inheriting method, headers, and
   body from the unstamped template request.
+- **Paginator origin pinning** (`pagination.paginator`, `pagination.strategy`).
+  `Paginator` and `AsyncPaginator` now pin the walk's trust root to the initial
+  request's origin (`scheme`, `host`, effective `port`) and refuse subsequent
+  pages on untrusted origins (other than a standard-port HTTP-to-HTTPS upgrade
+  on the same host), non-HTTP(S) schemes, or unexpected URL `userinfo` with a
+  non-retryable `SdkError` (keeping `continuation_token` unset and never
+  echoing query/userinfo secrets). Callers can opt specific additional origins
+  in via `trusted_origins=[...]`, and `LinkHeaderStrategy` discards embedded
+  `userinfo` from server-supplied `Link` targets.
 
 ### Verified
 

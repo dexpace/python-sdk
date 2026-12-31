@@ -24,7 +24,7 @@ Three built-ins cover the common conventions:
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 from urllib.parse import urljoin
 
@@ -351,10 +351,11 @@ class LinkHeaderStrategy[T]:
 
         A relative or query-only target is resolved against ``base_url`` (the
         answering response's URL, defaulting to ``template.url`` so the base
-        path survives a ``<?page=2>`` reference). A malformed or unparseable
-        target ends pagination — it returns ``None`` rather than raising, so
-        one bad ``Link`` value never aborts a walk that has already yielded
-        good pages.
+        path survives a ``<?page=2>`` reference). Any ``userinfo`` embedded in
+        a server-supplied ``Link`` target is discarded. A malformed or
+        unparseable target ends pagination — it returns ``None`` rather than
+        raising, so one bad ``Link`` value never aborts a walk that has already
+        yielded good pages.
 
         Args:
             target: The raw link target URI, or ``None`` when the relation is
@@ -376,6 +377,8 @@ class LinkHeaderStrategy[T]:
             resolved = Url.parse(absolute)
         except ValueError:
             return None
+        if resolved.userinfo is not None:
+            resolved = replace(resolved, userinfo=None)
         return template.with_url(resolved)
 
 

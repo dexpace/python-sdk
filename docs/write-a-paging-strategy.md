@@ -104,8 +104,14 @@ from-scratch `parse` only when your API fits none of these.
 - **`Link` following (PAGINATION-06)**, if your convention is header-driven:
   resolve a relative target against the answering response's URL
   (`response.request.url` via `getattr(response, "request", None)` when
-  present, falling back to `template_request.url`), and fold a multi-line
-  `Link` header before parsing.
+  present, falling back to `template_request.url`), discard any embedded
+  `userinfo`, and fold a multi-line `Link` header before parsing.
+- **Origin pinning.** `Paginator` and `AsyncPaginator` pin the walk's trust root
+  to the initial request's origin (`scheme`, `host`, effective `port`) and raise
+  `SdkError` (with `continuation_token=None`) before fetching any next page on
+  an untrusted origin (other than a standard-port HTTP→HTTPS upgrade on the same
+  host). Callers whose APIs genuinely paginate across hosts can opt in via
+  `trusted_origins=[...]`.
 - **Carry `raw`.** Pass the originating response through as `Page(raw=...)` so
   the paginator can close the underlying connection.
 
