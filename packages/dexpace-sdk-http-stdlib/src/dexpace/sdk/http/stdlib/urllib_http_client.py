@@ -240,6 +240,16 @@ class UrllibHttpClient:
 
 def _build_urllib_request(request: Request) -> _UrllibRequest:
     headers, body_bytes = _prepare(request)
+    # ``urllib.request`` does not parse ``user:pw@host`` the way httpx and
+    # requests do: it treats the whole authority as the host name and fails
+    # with a DNS error. Follow the same rule as those transports — turn URL
+    # userinfo into a Basic Authorization header and send the redacted URL.
+    userinfo = request.url.userinfo
+    if userinfo is not None and "Authorization" not in headers:
+        import base64
+
+        encoded = base64.b64encode(userinfo.encode("utf-8")).decode("ascii")
+        headers = headers.with_added("Authorization", f"Basic {encoded}")
     # ``urllib.request.Request`` accepts a ``Mapping[str, str]`` only, so
     # multi-value headers are joined into a single comma-separated string
     # rather than dropped. Safe for most list-typed headers (``Accept``,
@@ -248,7 +258,7 @@ def _build_urllib_request(request: Request) -> _UrllibRequest:
     # in proxy/forwarder scenarios). See module docstring.
     flattened = {name: ", ".join(values) for name, values in headers.items()}
     return _UrllibRequest(
-        url=request.url.wire_form(),
+        url=str(request.url),
         data=body_bytes,
         headers=flattened,
         method=str(request.method),
