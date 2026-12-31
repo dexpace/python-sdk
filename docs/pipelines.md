@@ -88,6 +88,12 @@ their sync counterparts occupy, so the async stack emits the same per-attempt
 wire logs and per-attempt tracing span as the sync default — the two pillars are
 at parity here.
 
+The stateful loops (`RetryPolicy` / `AsyncRetryPolicy`, `RedirectPolicy` /
+`AsyncRedirectPolicy`, and `BearerTokenPolicy` / `AsyncBearerTokenPolicy`) each
+run from a single private sans-I/O generator driven by the sync and async
+runners in `pipeline._flow`, sharing configuration defaults and cleanup
+ordering across both pillars without changing the public policy surface.
+
 ## Mutable scratchpad — `PipelineContext`
 
 Each policy receives a `PipelineContext` with:

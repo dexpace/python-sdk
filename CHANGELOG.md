@@ -66,6 +66,13 @@ Changed).
 
 ### Changed
 
+- **Shared sans-I/O loop generators** (`pipeline._flow`, `pipeline.policies.retry` / `async_retry`,
+  `pipeline.policies.redirect` / `async_redirect`, `http.auth.policies`). Moved the retry,
+  redirect, and 401/407 bearer challenge exchange loops into one private sans-I/O generator each,
+  driven by both the sync and async pipelines, with single-sourced configuration defaults across
+  the retry and redirect twins, lazy visited-URL set creation on redirects, and close-error
+  protection so a failing `close()` during error or cancellation unwinding never masks the primary
+  error. No public API changes.
 - **Retry tuning** (`pipeline.policies.retry` / `async_retry`). More
   configurable backoff and clearer rules for which responses and exceptions are
   retried, including respecting `Retry-After`. The async retry path now observes
