@@ -379,12 +379,7 @@ async def reap_test_resources() -> None:
     The underlying OS socket needs its owning event loop to process one more
     iteration to finish tearing down, so this must run as a real ``await`` on
     that same loop before it closes — a synchronous "mark closed" flag is not
-    enough. `conftest.py`'s ``pytest_runtest_teardown`` hook (a *global*
-    pytest hook, unlike a fixture, so it fires for every test regardless of
-    which conftest.py defines it — including the shared battery's own test
-    file) drives this via ``loop.run_until_complete`` immediately after each
-    test item, while that item's own loop is still open but no longer
-    running.
+    enough. The async fixture awaits cleanup before its loop closes.
     """
     while _LIVE_SESSIONS:
         await _LIVE_SESSIONS.pop().close()
@@ -486,6 +481,10 @@ class AiohttpAsyncHarness(AsyncTransportHarness):
         self._core = _HarnessCore()
         self._server = _RealServer(self._core)
         self._byo_session: aiohttp.ClientSession | None = None
+
+    async def ashutdown(self) -> None:
+        """Release loop-bound resources before the test loop closes."""
+        await reap_test_resources()
 
     def expect(self, outcome: Outcome) -> None:
         self._core.program(outcome)

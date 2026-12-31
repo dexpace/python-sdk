@@ -370,6 +370,10 @@ class SyncTransportHarness(_BaseHarness):
 class AsyncTransportHarness(_BaseHarness):
     """Builds and programs an asynchronous transport adapter under test."""
 
+    async def ashutdown(self) -> None:
+        """Release resources on the test loop, defaulting to synchronous cleanup."""
+        self.shutdown()
+
     @abstractmethod
     def new_async_client(self, **options: object) -> AsyncHttpClient:
         """Return a fresh asynchronous adapter bound to this harness's program.

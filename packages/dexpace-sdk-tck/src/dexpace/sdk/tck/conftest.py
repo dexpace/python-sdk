@@ -21,6 +21,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+import pytest_asyncio
 
 from .fake_transport import InMemoryAsyncHarness, InMemorySyncHarness
 from .harness import (
@@ -31,7 +32,7 @@ from .harness import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
 
 
 def _register(registry: list[tuple[str, type]], label: str, factory: type) -> None:
@@ -71,12 +72,12 @@ def sync_harness(request: pytest.FixtureRequest) -> Iterator[SyncTransportHarnes
         harness.shutdown()
 
 
-@pytest.fixture
-def async_harness(request: pytest.FixtureRequest) -> Iterator[AsyncTransportHarness]:
+@pytest_asyncio.fixture
+async def async_harness(request: pytest.FixtureRequest) -> AsyncIterator[AsyncTransportHarness]:
     """Yield a fresh asynchronous harness, shutting it down on teardown."""
     harness = request.param()
     assert isinstance(harness, AsyncTransportHarness)
     try:
         yield harness
     finally:
-        harness.shutdown()
+        await harness.ashutdown()
