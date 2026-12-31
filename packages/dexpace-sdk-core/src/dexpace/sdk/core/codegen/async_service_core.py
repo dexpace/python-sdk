@@ -57,6 +57,12 @@ __all__ = ["AsyncServiceCore"]
 type _Witness[T] = type[T] | TypeRef[T]
 
 
+def _validate_sse_reconnect(request: Request, *, reconnect: bool) -> None:
+    """Reject ``reconnect=True`` when the opening SSE request carries a body."""
+    if reconnect and request.body is not None:
+        raise ValueError("reconnect=True is not supported for SSE requests with a body")
+
+
 class AsyncServiceCore:
     """Asynchronous executor over the shared pure planners.
 
@@ -411,40 +417,33 @@ class AsyncServiceCore:
     ) -> AsyncTypedSseConnection[T]:
         """Return a typed async SSE connection over the operation's event stream.
 
-        Defaults to a single request (``reconnect=False``) that ends cleanly
-        when the server closes the stream, which matches streaming POST
-        endpoints. Pass ``reconnect=True`` for EventSource-style automatic
-        reconnection on body-less requests (requests with a body reject
-        ``reconnect=True`` to avoid replaying non-idempotent payloads).
+        Defaults to a single request (``reconnect=False``) that ends cleanly on
+        EOF. Pass ``reconnect=True`` for EventSource-style reconnection on
+        body-less requests.
 
         Args:
             op: The static operation description opening the stream.
             input: The per-call values for the opening request.
-            mapper: Maps ``(event_name, data)`` to a typed value or an
-                `SseSignal` (skip / done).
-            reconnect: When ``True``, automatically reconnect per EventSource
-                rules (only permitted for requests without a body). Defaults
-                to ``False`` (single request, ends on EOF).
-            auth: The per-call auth tier, resolved as for `execute` (over the
-                operation and client tiers) before every (re)connection.
+            mapper: Maps ``(event_name, data)`` to a typed value or `SseSignal`.
+            reconnect: When ``True``, automatically reconnect on EOF and
+                transient errors (body-less requests only). Defaults to
+                ``False``.
+            auth: Per-call auth tier resolved before every (re)connection.
             **call_options: Per-call overrides forwarded to every (re)connection.
 
         Returns:
             An `AsyncTypedSseConnection` over ``mapper``'s value type.
 
         Raises:
-            AuthResolutionError: If the selected auth tier is present but
-                unsatisfiable.
-            ValueError: If ``reconnect=True`` is requested for a request with a
-                body.
+            AuthResolutionError: If the selected auth tier is unsatisfiable.
+            ValueError: If ``reconnect=True`` is set for a request with a body.
         """
         from ..http.sse.connection import AsyncSseConnection
         from ..http.sse.typed import AsyncTypedSseConnection
 
         resolved = self._resolve_auth(op.auth, auth)
         request = plan_request(op, input, self._base_url, self._serde)
-        if reconnect and request.body is not None:
-            raise ValueError("reconnect=True is not supported for SSE requests with a body")
+        _validate_sse_reconnect(request, reconnect=reconnect)
         connection = AsyncSseConnection(
             self._page_sender(resolved, call_options), request, reconnect=reconnect
         )
