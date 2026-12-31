@@ -38,9 +38,11 @@ to a foreign origin drops the credential entirely instead.
   `ctx.options["enforce_https"] = False`).
 - Caches the most recent `AccessTokenInfo` in a `TokenCache` (default:
   `InMemoryTokenCache`).
-- Calls `AccessTokenInfo.needs_refresh()` before each request; refreshes
-  proactively when `refresh_on` has passed or `expires_on - leeway`
-  (default 300 s) has been reached.
+- Uses the token cache's refresh classification (`REFRESH_MARGIN_SECONDS`,
+  default 30 s) before each request; refreshes proactively when
+  `refresh_on` has passed or `expires_on - margin` has been reached.
+  (`AccessTokenInfo.needs_refresh()` itself still defaults to
+  `leeway_seconds=300`.)
 - On a 401 response, invalidates the cached token — but only when that
   token still matches the `Authorization` header this request carried, so
   a stale rejection cannot discard a token a concurrent refresh already

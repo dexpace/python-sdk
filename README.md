@@ -28,7 +28,7 @@ your dependency budget, or write your own: the Protocol is six lines.
 ## Packages
 
 The repository is a [`uv`](https://docs.astral.sh/uv/)-managed workspace of
-five distributions sharing the `dexpace.sdk.*` namespace. Each transport
+six distributions sharing the `dexpace.sdk.*` namespace. Each transport
 package depends on `dexpace-sdk-core` and exactly one HTTP library.
 
 | Package                     | Provides                                                  | Third-party dependencies |
@@ -38,6 +38,7 @@ package depends on `dexpace-sdk-core` and exactly one HTTP library.
 | `dexpace-sdk-http-httpx`    | `HttpxHttpClient` (sync), `AsyncHttpxHttpClient` (async)  | `httpx`                  |
 | `dexpace-sdk-http-aiohttp`  | `AiohttpHttpClient` (async)                               | `aiohttp`                |
 | `dexpace-sdk-http-requests` | `RequestsHttpClient` (sync)                               | `requests`               |
+| `dexpace-sdk-tck`           | Executable conformance kit (TCK) for transport adapters   | none (`[test]` extra: `pytest`, `pytest-asyncio`, `hypothesis`) |
 
 Install the core plus whichever transport you need:
 
@@ -183,7 +184,7 @@ Bottom-up, the layers are:
 | `http.webhooks`     | `WebhookVerifier`, `InvalidWebhookSignatureError` — HMAC signature verification with timestamp tolerance  |
 | `pagination`        | `Page`, `Paginator` / `AsyncPaginator`, `PaginationStrategy` (`CursorStrategy`, `PageNumberStrategy`, `LinkHeaderStrategy`) |
 | `pipeline`          | `Pipeline`, `AsyncPipeline`, `Policy` ABC, `Stage` enum, `StagedPipelineBuilder`, `default_pipeline()`   |
-| `pipeline.policies` | `RedirectPolicy`, `IdempotencyPolicy`, `RetryPolicy`, `SetDatePolicy`, `ClientIdentityPolicy`, `LoggingPolicy`, `OperationTracingPolicy`, `TracingPolicy` (async twins for all but `LoggingPolicy` and `TracingPolicy`) |
+| `pipeline.policies` | `RedirectPolicy`, `IdempotencyPolicy`, `RetryPolicy`, `SetDatePolicy`, `ClientIdentityPolicy`, `LoggingPolicy`, `OperationTracingPolicy`, `TracingPolicy` (plus async twins for all shipped policies) |
 | `client`            | `HttpClient` and `AsyncHttpClient` Protocols                                                             |
 | `serde`             | `Serde`, `Serializer`, `Deserializer` Protocols + `JsonSerde` reference impl                             |
 | `instrumentation`   | `ClientLogger`, `UrlRedactor`, `Tracer`, `Span`, `InstrumentationContext`, `contextvars` correlation helpers, noop singletons |
@@ -242,7 +243,7 @@ uv sync
 ```
 
 ```bash
-uv run pytest -q                 # run the full test suite across 5 packages
+uv run pytest -q                 # run the full test suite across 6 packages
 uv run mypy --strict             # type-check every package under strict mode
 uv run ruff check                # lint
 uv run ruff format --check       # formatting gate

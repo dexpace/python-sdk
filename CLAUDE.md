@@ -207,14 +207,14 @@ Layered, bottom-up:
    `Pipeline` / `AsyncPipeline` run an ordered set of policies grouped into
    `Stage`s via `StagedPipelineBuilder`. Shipped policies: redirect,
    idempotency, retry, set-date, client-identity, logging, tracing, and
-   operation-tracing. Async twins exist for redirect, idempotency, retry,
-   set-date, client-identity, and operation-tracing; logging and the
-   per-attempt tracing policy are sync-only.
+   operation-tracing. Async twins exist for all shipped policies: redirect,
+   idempotency, retry, set-date, client-identity, logging, tracing, and
+   operation-tracing.
    `default_pipeline()` / `default_async_pipeline()` assemble the standard
    stack in the order operation-tracing → redirect → idempotency → retry →
-   set-date → client-identity → [auth] → logging → tracing (the async
-   pipeline keeps operation-tracing but omits logging and the per-attempt
-   tracing span). The lower-level
+   set-date → client-identity → [auth] → logging → tracing (`default_async_pipeline()`
+   wires both `AsyncLoggingPolicy` and `AsyncTracingPolicy`, and omits
+   `AsyncRedirectPolicy` unless the caller passes it explicitly). The lower-level
    `pipeline/step/PipelineStep` Protocol (`(input, context) -> output`) plus
    `StepMetadata` remain for custom composition.
 5. **`client/HttpClient`** — single-method Protocol
