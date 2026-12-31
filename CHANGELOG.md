@@ -141,6 +141,21 @@ Changed).
   `asyncio_http_client`). Both now raise a `ServiceResponseError` worded
   `Invalid status code: …` for a status outside 100–599, matching the other
   adapters.
+- **Non-HTTP(S) redirects and transport schemes** (`pipeline.policies.redirect`,
+  `http.stdlib.urllib_http_client`, `http.stdlib.asyncio_http_client`,
+  `http.aiohttp.client`). `RedirectPolicy` and `AsyncRedirectPolicy` now follow
+  only `http` and `https` redirect targets (case-insensitive), returning the
+  3xx response unfollowed for any other scheme (such as `file:`, `ftp:`,
+  `data:`, or `javascript:`). `UrllibHttpClient` rejects non-HTTP(S) schemes
+  before draining the request body and builds its `OpenerDirector` explicitly
+  with only the HTTP, HTTPS, unknown-scheme, and HTTP error handlers —
+  excluding `ProxyHandler`, `FileHandler`, `FTPHandler`, `DataHandler`, and
+  `HTTPRedirectHandler` — so non-HTTP(S) URLs raise `ServiceRequestError`
+  without opening local files, non-HTTP connections, or implicit environment
+  proxies. `AsyncioHttpClient` and `AiohttpHttpClient` likewise reject
+  non-HTTP(S) schemes (including `ws://`/`wss://`) with `ServiceRequestError`
+  before opening a socket, and the transport conformance kit verifies
+  non-HTTP(S) scheme rejection across all adapters.
 
 ### Verified
 

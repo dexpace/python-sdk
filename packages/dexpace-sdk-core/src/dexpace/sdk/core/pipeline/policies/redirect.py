@@ -20,6 +20,9 @@ Credential hygiene follows the same rules as browsers / OkHttp / the JDK:
   hop, so a same-origin sub-redirect that lands back on a foreign host cannot
   re-expose the caller's credentials.
 - ``userinfo`` in the ``Location`` URL is always discarded.
+- Only ``http`` and ``https`` redirect target schemes (case-insensitive) are
+  followed; any other scheme (``file:``, ``ftp:``, ``data:``, ``javascript:``,
+  …) leaves the current 3xx response unfollowed.
 - An HTTPS→HTTP scheme downgrade is rejected by default (the hop is not
   followed); ``allow_scheme_downgrade=True`` permits it but logs a warning.
 
@@ -65,6 +68,7 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_ALLOWED_REDIRECT_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 _CONTENT_HEADER_PREFIX: str = "content-"
 _AUTHORIZATION_HEADER: str = "authorization"
 
@@ -311,13 +315,14 @@ class RedirectPolicy(Policy):
         """Construct the reissued request for one redirect hop.
 
         Returns ``None`` when the redirect should not be followed — a malformed
-        ``Location`` that cannot be resolved, a denied HTTPS→HTTP downgrade, a
-        method not in ``allowed_methods`` for 301/302/307/308, or
-        ``follow_303`` being ``False`` for 303. ``predicate_authorized``
-        bypasses the method-allowlist and ``follow_303`` gates (the caller's
-        predicate already decided to follow). The caller treats ``None`` as
-        "stop and hand back the current response unfollowed", leaving that
-        response open.
+        ``Location`` that cannot be resolved, a target scheme other than
+        ``http`` or ``https``, a denied HTTPS→HTTP downgrade, a method not in
+        ``allowed_methods`` for 301/302/307/308, or ``follow_303`` being
+        ``False`` for 303. ``predicate_authorized`` bypasses the
+        method-allowlist and ``follow_303`` gates (the caller's predicate
+        already decided to follow), but never bypasses the ``http`` / ``https``
+        scheme allowlist. The caller treats ``None`` as "stop and hand back the
+        current response unfollowed", leaving that response open.
 
         Cross-origin is judged against ``seed_origin`` (the original request's
         origin), not this hop's origin, so a same-origin sub-redirect on a
@@ -334,6 +339,8 @@ class RedirectPolicy(Policy):
             # authority, …) has no resolvable target. Signal "do not follow" so
             # the loop hands the response back unfollowed and open — the same
             # disposition as loop detection / max-hops exhaustion.
+            return None
+        if next_url.scheme.lower() not in _ALLOWED_REDIRECT_SCHEMES:
             return None
         if self._is_scheme_downgrade(request.url, next_url):
             if not self.allow_scheme_downgrade:

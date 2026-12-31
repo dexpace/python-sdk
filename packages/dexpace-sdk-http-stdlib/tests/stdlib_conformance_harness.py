@@ -445,6 +445,8 @@ class _ObservableUrllibClient:
         """
         if self._closed:
             raise ServiceRequestError("client is closed")
+        if request.url.scheme.lower() not in ("http", "https"):
+            return self._real.execute(request)
         retargeted, timeout = _route(self._core, request, self._default_timeout)
         call_id = retargeted.headers.get(_CALL_ID_HEADER)
         try:
@@ -563,6 +565,8 @@ class _ObservableAsyncioClient:
         """
         if self._closed:
             raise ServiceRequestError("client is closed")
+        if request.url.scheme.lower() not in ("http", "https"):
+            return await self._real.execute(request)
         retargeted, timeout = _route(self._core, request, self._default_timeout)
         call_id = retargeted.headers.get(_CALL_ID_HEADER)
         try:

@@ -69,6 +69,7 @@ _ZERO_LENGTH_METHODS: Final[frozenset[str]] = frozenset({"POST", "PUT", "PATCH"}
 #: Proxy schemes this reference adapter can actually route through; anything
 #: else is discoverable as unsupported rather than silently ignored.
 _SUPPORTED_PROXY_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
+_ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 
 
 # --------------------------------------------------------------------------- #
@@ -545,6 +546,8 @@ class FakeSyncHttpClient(_AdapterBase):
         """Send ``request`` once and adapt the programmed native outcome."""
         if self._closed:
             raise ServiceRequestError("FakeSyncHttpClient is closed")
+        if request.url.scheme.lower() not in _ALLOWED_SCHEMES:
+            raise ServiceRequestError(f"Unsupported URL scheme: {request.url.scheme!r}")
         headers, body = self._prepare(request)
         self._record(request, headers, body)
         outcome = self._core.take()
@@ -610,6 +613,8 @@ class FakeAsyncHttpClient(_AdapterBase):
         """
         if self._closed:
             raise ServiceRequestError("FakeAsyncHttpClient is closed")
+        if request.url.scheme.lower() not in _ALLOWED_SCHEMES:
+            raise ServiceRequestError(f"Unsupported URL scheme: {request.url.scheme!r}")
         headers, body = self._prepare(request)
         self._record(request, headers, body)
         outcome = self._core.take()

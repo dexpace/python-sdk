@@ -456,3 +456,91 @@ class TestCredentialHygieneBattery:
         )
         await _run(client, AsyncRedirectPolicy(), _request())
         assert "%20" in str(client.requests[1].url)
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "file://localhost/tmp/secret.txt",
+            "FILE://localhost/tmp/secret.txt",
+            "file:///etc/passwd",
+            "ftp://ftp.example.com/pub/file",
+            "FTP://ftp.example.com/pub/file",
+            "data://example.com/text/plain,hello",
+            "data:text/plain;base64,SGVsbG8=",
+            "javascript://example.com/%0aalert(1)",
+            "javascript:alert(1)",
+            "gopher://example.com/1",
+        ],
+    )
+    async def test_non_http_redirect_schemes_not_followed(self, location: str) -> None:
+        final = _TrackingAsyncBody()
+        client = _ScriptedAsyncClient(
+            [_Hop(Status.FOUND, location, body=final), _Hop(Status.OK)],
+        )
+        response = await _run(
+            client, AsyncRedirectPolicy(), _request(url="http://example.com/start")
+        )
+        assert response.status is Status.FOUND
+        assert not final.closed
+        assert len(client.requests) == 1
+
+    @pytest.mark.parametrize("location", ["file://localhost/tmp/secret.txt", "ftp://example.com/f"])
+    async def test_non_http_redirect_not_followed_even_with_downgrade_or_predicate(
+        self,
+        location: str,
+    ) -> None:
+        for policy in (
+            AsyncRedirectPolicy(allow_scheme_downgrade=True),
+            AsyncRedirectPolicy(should_redirect=lambda _condition: True),
+        ):
+            final = _TrackingAsyncBody()
+            client = _ScriptedAsyncClient(
+                [_Hop(Status.FOUND, location, body=final), _Hop(Status.OK)],
+            )
+            response = await _run(client, policy, _request(url="http://example.com/start"))
+            assert response.status is Status.FOUND
+            assert not final.closed
+            assert len(client.requests) == 1
+
+    async def test_http_to_https_same_host_upgrade_followed(self) -> None:
+        client = _ScriptedAsyncClient(
+            [_Hop(Status.MOVED_PERMANENTLY, "https://example.com/next"), _Hop(Status.OK)],
+        )
+        response = await _run(
+            client, AsyncRedirectPolicy(), _request(url="http://example.com/start")
+        )
+        assert response.status is Status.OK
+        assert len(client.requests) == 2
+        assert str(client.requests[1].url) == "https://example.com/next"
+
+    async def test_uppercase_http_and_https_redirect_targets_handled_case_insensitively(
+        self,
+    ) -> None:
+        upgrade_client = _ScriptedAsyncClient(
+            [_Hop(Status.FOUND, "HTTPS://example.com/next"), _Hop(Status.OK)],
+        )
+        upgrade_resp = await _run(
+            upgrade_client, AsyncRedirectPolicy(), _request(url="http://example.com/start")
+        )
+        assert upgrade_resp.status is Status.OK
+        assert len(upgrade_client.requests) == 2
+
+        downgrade_client = _ScriptedAsyncClient(
+            [_Hop(Status.FOUND, "HTTP://example.com/next"), _Hop(Status.OK)],
+        )
+        downgrade_resp = await _run(
+            downgrade_client, AsyncRedirectPolicy(), _request(url="https://example.com/start")
+        )
+        assert downgrade_resp.status is Status.FOUND
+        assert len(downgrade_client.requests) == 1
+
+    async def test_scheme_relative_location_preserves_scheme_and_follows(self) -> None:
+        client = _ScriptedAsyncClient(
+            [_Hop(Status.FOUND, "//other.example.com/next"), _Hop(Status.OK)],
+        )
+        response = await _run(
+            client, AsyncRedirectPolicy(), _request(url="https://example.com/start")
+        )
+        assert response.status is Status.OK
+        assert len(client.requests) == 2
+        assert str(client.requests[1].url) == "https://other.example.com/next"

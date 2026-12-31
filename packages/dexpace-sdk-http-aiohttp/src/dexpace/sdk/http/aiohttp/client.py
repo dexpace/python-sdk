@@ -55,6 +55,7 @@ _UPLOAD_CHUNK: Final[int] = 8192
 #: Methods whose semantics call for an explicit zero-length body substitution
 #: when the caller supplies no payload (RFC 9110 §8.6).
 _ZERO_LENGTH_METHODS: Final[frozenset[str]] = frozenset({"POST", "PUT", "PATCH"})
+_ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 
 
 class AiohttpHttpClient:
@@ -90,6 +91,8 @@ class AiohttpHttpClient:
     async def execute(self, request: Request) -> AsyncResponse:
         if self._closed:
             raise ServiceRequestError("AiohttpHttpClient is closed")
+        if request.url.scheme.lower() not in _ALLOWED_SCHEMES:
+            raise ServiceRequestError(f"Unsupported URL scheme: {request.url.scheme!r}")
         session = await self._ensure_session()
         # Per-phase budgets (not a single ``total=``) so aiohttp raises the
         # distinguishable ``ConnectionTimeoutError`` for a connect-phase stall

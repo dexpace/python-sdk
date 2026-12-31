@@ -669,3 +669,36 @@ async def test_malformed_inbound_header_dropped_others_preserved() -> None:
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(gen)
+
+
+async def test_non_http_schemes_rejected_without_opening_socket() -> None:
+    # Non-HTTP(S) schemes must be rejected before any socket connect is
+    # attempted — pointing file:// or ftp:// at a real listening loopback port
+    # must raise ServiceRequestError with zero connections accepted.
+    connections = 0
+
+    async def count_connection(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        nonlocal connections
+        connections += 1
+        await _handle_ok(reader, writer)
+
+    gen = _serve(count_connection)
+    base = await anext(gen)
+    port = Url.parse(base).port
+    assert port is not None
+    try:
+        async with AsyncioHttpClient(timeout=2.0) as client:
+            for url in (
+                f"file://127.0.0.1:{port}/secret.txt",
+                f"ftp://127.0.0.1:{port}/resource",
+                "data://localhost/text/plain,hello",
+            ):
+                with pytest.raises(ServiceRequestError):
+                    await client.execute(Request(method=Method.GET, url=Url.parse(url)))
+        assert connections == 0
+    finally:
+        with pytest.raises(StopAsyncIteration):
+            await anext(gen)

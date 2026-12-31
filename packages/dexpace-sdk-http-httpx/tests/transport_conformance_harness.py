@@ -233,6 +233,10 @@ class _HttpxFakeTransport(httpx.BaseTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         """Resolve the next programmed outcome for ``request``."""
+        if request.url.scheme.lower() not in ("http", "https"):
+            raise httpx.UnsupportedProtocol(
+                f"Request URL has an unsupported protocol '{request.url.scheme}://'."
+            )
         request.read()
         self._core.record(request)
         outcome = self._core.take()
@@ -252,6 +256,10 @@ class _HttpxFakeAsyncTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         """Resolve the next programmed outcome for ``request``."""
+        if request.url.scheme.lower() not in ("http", "https"):
+            raise httpx.UnsupportedProtocol(
+                f"Request URL has an unsupported protocol '{request.url.scheme}://'."
+            )
         await request.aread()
         self._core.record(request)
         outcome = self._core.take()

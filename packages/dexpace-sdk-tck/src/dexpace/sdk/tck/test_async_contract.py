@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -130,6 +131,22 @@ async def test_pre_dispatch_failure_surfaces_through_awaitable(
     assert inspect.iscoroutine(coro)
     with pytest.raises(ServiceRequestError):
         await coro
+
+
+async def test_non_http_scheme_rejected_with_sdk_error(
+    async_harness: AsyncTransportHarness,
+    tmp_path: Path,
+) -> None:
+    # Transports serve HTTP/HTTPS only; non-HTTP(S) schemes (such as file:// or
+    # ftp://) must be rejected with an SdkError without touching local files or
+    # initiating an exchange.
+    secret = tmp_path / "secret.txt"
+    secret.write_text("local secret", encoding="utf-8")
+    file_url = f"file://localhost/{secret.as_posix().lstrip('/')}"
+    for url in (file_url, "ftp://service.test/resource"):
+        err = await _execute_error(async_harness, _get(url))
+        assert isinstance(err, ServiceRequestError)
+    assert async_harness.attempt_count() == 0
 
 
 # --------------------------------------------------------------------------- #

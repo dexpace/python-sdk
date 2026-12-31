@@ -44,11 +44,17 @@ Limitations of the underlying ``urllib.request`` transport:
   itself already lost. Not reproducible by bypassing ``http.client`` without
   abandoning ``urllib.request`` entirely, so it is documented here instead.
 
-Redirects are **not** followed by this transport. A custom opener disables
-``urllib``'s built-in ``HTTPRedirectHandler`` so 3xx responses surface to
-the pipeline as ordinary ``Response`` objects, letting the redirect policy
-own hop limits, the method matrix, and cross-origin credential stripping —
-matching the other adapters (all of which disable library-level redirects).
+Redirects are **not** followed by this transport, environment proxy variables
+are not read automatically (matching the SDK's opt-in-only proxy rule), and
+only ``http`` / ``https`` schemes are supported. Requests with any other scheme
+are rejected with `ServiceRequestError` before draining the request body, and
+as defense-in-depth a private ``OpenerDirector`` is assembled manually with
+only the HTTP, HTTPS, unknown-scheme, and HTTP error handlers — omitting
+``ProxyHandler``, ``HTTPRedirectHandler``, ``FileHandler``, ``FTPHandler``, and
+``DataHandler``. As a result, 3xx responses surface to the pipeline as ordinary
+``Response`` objects (letting the redirect policy own hop limits, the method
+matrix, and cross-origin credential stripping), and non-HTTP(S) URLs never open
+local files or non-HTTP connections.
 
 The response body is exposed as a `ResponseBody.from_stream` wrapper over a
 read-mapping adapter so streaming reads on the response side are possible
@@ -65,7 +71,14 @@ from http.client import HTTPResponse
 from types import TracebackType
 from typing import Final, Self
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, OpenerDirector, build_opener
+from urllib.request import (
+    HTTPDefaultErrorHandler,
+    HTTPErrorProcessor,
+    HTTPHandler,
+    HTTPSHandler,
+    OpenerDirector,
+    UnknownHandler,
+)
 from urllib.request import Request as _UrllibRequest
 
 from dexpace.sdk.core.errors import (
@@ -84,6 +97,7 @@ from dexpace.sdk.core.http.response.status import Status
 _LOGGER: Final = logging.getLogger("dexpace.sdk.http.stdlib.urllib")
 
 _DEFAULT_TIMEOUT: Final[float] = 30.0
+_ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 
 # ``http.client.HTTPResponse.version`` is an integer: ``10`` for HTTP/1.0 and
 # ``11`` for HTTP/1.1. Map it onto the SDK's protocol enum; default elsewhere.
@@ -93,34 +107,30 @@ _PROTOCOL_BY_VERSION: Final[Mapping[int, Protocol]] = {
 }
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
-    """Redirect handler that refuses to follow 3xx responses.
+def _build_http_opener() -> OpenerDirector:
+    """Build an opener restricted to HTTP/HTTPS with redirects and env proxies disabled.
 
-    Returning ``None`` from ``redirect_request`` tells ``urllib`` not to
-    reissue the request, so the 3xx surfaces as an ``HTTPError`` that the
-    ``execute`` path converts into a normal ``Response``. This keeps redirect
-    handling (hop caps, the method matrix, cross-origin credential stripping)
-    in the pipeline's redirect policy rather than in the transport.
+    Constructs ``OpenerDirector`` explicitly with only the HTTP, HTTPS,
+    unknown-scheme, and HTTP error handlers. Omitting ``ProxyHandler``,
+    ``FileHandler``, ``FTPHandler``, ``DataHandler``, and
+    ``HTTPRedirectHandler`` ensures environment proxy variables are never read
+    implicitly, non-HTTP(S) URLs raise ``URLError`` via ``UnknownHandler``
+    instead of opening local files or non-HTTP connections, and 3xx responses
+    surface as ``HTTPError`` for the pipeline's redirect policy to handle.
     """
-
-    def redirect_request(
-        self,
-        req: _UrllibRequest,
-        fp: object,
-        code: int,
-        msg: str,
-        headers: object,
-        newurl: str,
-    ) -> None:
-        return None
-
-
-def _build_no_redirect_opener() -> OpenerDirector:
-    """Build an opener whose redirect handler does not follow 3xx responses."""
-    return build_opener(_NoRedirectHandler)
+    opener = OpenerDirector()
+    for handler in (
+        UnknownHandler(),
+        HTTPHandler(),
+        HTTPSHandler(),
+        HTTPDefaultErrorHandler(),
+        HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
 
 
-_OPENER: Final[OpenerDirector] = _build_no_redirect_opener()
+_OPENER: Final[OpenerDirector] = _build_http_opener()
 
 
 class UrllibHttpClient:
@@ -132,9 +142,13 @@ class UrllibHttpClient:
     call, streams the response into a buffered ``ResponseBody``, and maps
     urllib failure modes into the SDK error hierarchy.
 
-    Redirects are not followed at the transport layer (a private opener
-    disables ``urllib``'s ``HTTPRedirectHandler``), so 3xx responses reach
-    the pipeline intact.
+    Redirects are not followed at the transport layer, environment proxies are
+    not read implicitly, and non-HTTP(S) schemes are rejected before draining
+    the request body (with a private opener registering only HTTP, HTTPS,
+    unknown-scheme, and HTTP error handlers — omitting ``ProxyHandler``,
+    ``HTTPRedirectHandler``, ``FileHandler``, ``FTPHandler``, and
+    ``DataHandler``), so 3xx responses reach the pipeline intact and
+    unsupported schemes raise `ServiceRequestError`.
 
     See the module docstring for the full list of underlying ``urllib``
     limitations (no streaming uploads, coarse timeouts, multi-value
@@ -162,8 +176,9 @@ class UrllibHttpClient:
 
         Exception-mapping matrix (native cause -> SDK type):
 
-        - Connection refused / DNS failure (``URLError`` wrapping a
-          non-timeout ``OSError``) -> `ServiceRequestError`.
+        - Connection refused / DNS failure / unsupported URL scheme
+          (early scheme guard or ``URLError`` wrapping a non-timeout
+          ``OSError`` / unknown-scheme reason) -> `ServiceRequestError`.
         - Connect-phase timeout (``URLError(reason=TimeoutError)``) ->
           `ServiceRequestTimeoutError`. Discriminated from a bare
           ``TimeoutError`` by *type* (``isinstance(err.reason,
@@ -179,8 +194,9 @@ class UrllibHttpClient:
           truncation) is mapped by `_ReadMappingStream`, not here.
 
         Raises:
-            ServiceRequestError: When the connection cannot be established,
-                or the response is too garbled to interpret at all.
+            ServiceRequestError: When the URL scheme is unsupported, the
+                connection cannot be established, or the response is too
+                garbled to interpret at all.
             ServiceRequestTimeoutError: When the connection times out before
                 the request is transmitted (connect phase).
             ServiceResponseError: When reading the response body fails.
@@ -189,6 +205,8 @@ class UrllibHttpClient:
         """
         if self._closed:
             raise ServiceRequestError("UrllibHttpClient is closed")
+        if request.url.scheme.lower() not in _ALLOWED_SCHEMES:
+            raise ServiceRequestError(f"Unsupported URL scheme: {request.url.scheme!r}")
         timeout = request.timeout if request.timeout is not None else self.timeout
         raw = _build_urllib_request(request)
         try:
