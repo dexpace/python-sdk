@@ -28,12 +28,17 @@ class QueryParams:
     Unlike ``Headers``, names are case-sensitive — RFC 3986 §3.4 makes
     case-sensitivity URL-scheme-defined and the HTTP/HTTPS schemes do not
     canonicalise. Compare names exactly as written.
+
+    Instances built via ``QueryParams.parse`` preserve the raw query string
+    verbatim until edited; equality, hashing, and lookups always operate on the
+    decoded parameter pairs.
     """
 
-    __slots__ = ("_data", "_hash")
+    __slots__ = ("_data", "_hash", "_raw")
 
     _data: tuple[tuple[str, tuple[str, ...]], ...]
     _hash: int | None
+    _raw: str | None
 
     def __init__(self, entries: _QueryEntries | None = None) -> None:
         data: dict[str, tuple[str, ...]] = {}
@@ -49,6 +54,7 @@ class QueryParams:
                     data[name] = (*existing, *value)
         object.__setattr__(self, "_data", tuple(data.items()))
         object.__setattr__(self, "_hash", None)
+        object.__setattr__(self, "_raw", None)
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError(f"{type(self).__name__} is immutable")
@@ -137,13 +143,18 @@ class QueryParams:
         return _construct_query(type(self), entries)
 
     def encode(self) -> str:
-        """Render to a strict RFC 3986 query string (no leading ``?``).
+        """Render to a wire query string (no leading ``?``).
 
-        Uses the pure, furl-free query codec: a space renders as ``%20`` (never
-        ``+``) and a ``+`` as ``%2B``, so the output is a true query component
-        rather than an ``application/x-www-form-urlencoded`` payload. Insertion
-        order is preserved verbatim.
+        An instance created via ``QueryParams.parse`` returns its original raw
+        query string verbatim until edited with ``with_added``, ``with_set``, or
+        ``without``. Programmatically constructed or edited instances render via
+        the pure, furl-free RFC 3986 query codec: a space renders as ``%20``
+        (never ``+``) and a ``+`` as ``%2B``, so the output is a true query
+        component rather than an ``application/x-www-form-urlencoded`` payload,
+        with insertion order preserved verbatim.
         """
+        if self._raw is not None:
+            return self._raw
         return render_query(self.flatten())
 
     def __str__(self) -> str:
@@ -173,10 +184,18 @@ class QueryParams:
         UTF-8 decoded, a wire ``+`` stays a literal ``+`` (it is NOT
         form-decoded to a space, unlike ``parse_qsl``), and a bare flag with no
         ``=`` becomes a present empty-string value distinct from an absent name.
+
+        The raw text (stripped of any leading ``?``) is preserved verbatim so
+        ``encode()`` round-trips untouched parsed queries without re-encoding
+        ``+`` to ``%2B``, appending ``=`` to bare flags, or regrouping repeated
+        names. Editing the result clears the raw text and re-renders through
+        the strict RFC 3986 codec.
         """
         if raw.startswith("?"):
             raw = raw[1:]
-        return cls(parse_query(raw))
+        instance = cls(parse_query(raw))
+        object.__setattr__(instance, "_raw", raw)
+        return instance
 
     @classmethod
     def empty(cls) -> QueryParams:
@@ -190,6 +209,7 @@ def _construct_query[Q: QueryParams](
     instance = cls.__new__(cls)
     object.__setattr__(instance, "_data", data)
     object.__setattr__(instance, "_hash", None)
+    object.__setattr__(instance, "_raw", None)
     return instance
 
 
