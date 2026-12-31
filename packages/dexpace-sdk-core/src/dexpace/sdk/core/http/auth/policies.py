@@ -131,8 +131,11 @@ class BearerTokenPolicy(Policy):
     origin recorded on the first pass. When a downstream redirect reissues the
     request against a different origin (scheme, host, or effective port), the
     policy forwards the request unchanged — it does not acquire, refresh, or
-    stamp a token — so the bearer token never reaches a foreign host. The
-    HTTPS-enforcement check applies only on that same-origin stamping path.
+    stamp a token, and a 401/407 response from that foreign host is returned
+    unchanged without evicting the cached token or invoking
+    ``challenge_handler`` / ``on_challenge`` — so credentials never reach a
+    foreign host. The HTTPS-enforcement check applies only on that same-origin
+    stamping path.
 
     Token serving is delegated to a `_SyncSingleFlight` coordinator: reads of
     the published token are wait-free, and concurrent refreshes are collapsed
@@ -185,6 +188,8 @@ class BearerTokenPolicy(Policy):
         response = self.next.send(request, ctx)
         status = int(response.status)
         if status not in (401, 407):
+            return response
+        if _crosses_recorded_origin(request, ctx):
             return response
         # On 401 the origin rejected the bearer token: drop it from the cache
         # so a later refresh re-fetches. Evict only when the cached token still
@@ -374,8 +379,11 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
     origin recorded on the first pass. When a downstream redirect reissues the
     request against a different origin (scheme, host, or effective port), the
     policy forwards the request unchanged — it does not acquire, refresh, or
-    stamp a token — so the bearer token never reaches a foreign host. The
-    HTTPS-enforcement check applies only on that same-origin stamping path.
+    stamp a token, and a 401/407 response from that foreign host is returned
+    unchanged without evicting the cached token or invoking
+    ``challenge_handler`` / ``on_challenge`` — so credentials never reach a
+    foreign host. The HTTPS-enforcement check applies only on that same-origin
+    stamping path.
     """
 
     STAGE = Stage.AUTH
@@ -415,6 +423,8 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
         response = await self.next.send(request, ctx)
         status = int(response.status)
         if status not in (401, 407):
+            return response
+        if _crosses_recorded_origin(request, ctx):
             return response
         # On 401 the origin rejected the bearer token: drop it from the cache
         # so a later refresh re-fetches. Evict only when the cached token still

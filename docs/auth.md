@@ -52,6 +52,10 @@ to a foreign origin drops the credential entirely instead.
   surfaced un-replayed rather than corrupting a half-consumed stream. The
   replayed response is returned regardless of its status; there is no
   challenge loop. Both the sync and async policies enforce this identically.
+- When a redirect crosses to a foreign origin, any `401` or `407` response
+  from that host is returned unchanged without evicting the origin's cached
+  token or consulting `challenge_handler` or `on_challenge`, so credentials
+  are never sent to a foreign host.
 
 ## Token cache
 

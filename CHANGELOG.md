@@ -110,6 +110,12 @@ Changed).
 
 ### Fixed
 
+- **Cross-origin challenge handling** (`http.auth.policies`).
+  `BearerTokenPolicy` and `AsyncBearerTokenPolicy` now return `401` and `407`
+  responses from a foreign origin unchanged after a cross-origin redirect,
+  without evicting the original origin's cached token or invoking
+  `challenge_handler` / `on_challenge`. This prevents Basic/Digest challenge
+  credentials from leaking to a redirect target on another origin.
 - **SSE parsing** (`http.sse.parser`) now strips a leading UTF-8 byte-order mark
   and cleans up the async stream deterministically on cancellation or exit.
 - **Digest auth** (`http.auth.digest`) honours the server-advertised charset
