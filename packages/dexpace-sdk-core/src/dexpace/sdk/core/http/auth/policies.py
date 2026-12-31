@@ -360,7 +360,7 @@ class BearerTokenPolicy(Policy):
         if options is not None:
             # ``TokenCache`` is keyed only by ``(scopes, audience)``; bypass it
             # when per-call options narrow the token so tenants/claims stay isolated.
-            token = self._single_flight._fetch_uncached(_provider)
+            token = self._single_flight.fetch_uncached(_provider)
         else:
             token = self._single_flight.get_token(_provider, force=force_refresh)
         return request.with_header("Authorization", f"{token.token_type} {token.token}")
@@ -600,7 +600,7 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
         if options is not None:
             # ``TokenCache`` is keyed only by ``(scopes, audience)``; bypass it
             # when per-call options narrow the token so tenants/claims stay isolated.
-            token = await self._single_flight._fetch_uncached(_provider)
+            token = await self._single_flight.fetch_uncached(_provider)
         else:
             token = await self._single_flight.get_token(_provider, force=force_refresh)
         return request.with_header("Authorization", f"{token.token_type} {token.token}")
@@ -668,11 +668,12 @@ def _bearer_repr(policy: BearerTokenPolicy | AsyncBearerTokenPolicy) -> str:
 
 
 def _token_options(call_options: dict[str, Any]) -> TokenRequestOptions | None:
-    """Project ``ctx.options`` onto ``TokenRequestOptions``."""
+    """Project ``ctx.options`` onto ``TokenRequestOptions``, ignoring ``None`` values."""
     options: TokenRequestOptions = {}
     for key in TokenRequestOptions.__annotations__:
-        if key in call_options:
-            options[key] = call_options[key]  # type: ignore[literal-required]
+        value = call_options.get(key)
+        if value is not None:
+            options[key] = value  # type: ignore[literal-required]
     return options or None
 
 

@@ -166,7 +166,7 @@ class _SyncSingleFlight:
             self._cache.set(self._scopes, fetched, self._audience)
             return fetched
 
-    def _fetch_uncached(self, provider: _SyncProvider) -> AccessTokenInfo:
+    def fetch_uncached(self, provider: _SyncProvider) -> AccessTokenInfo:
         """Fetch and validate a token without reading or updating the cache.
 
         Used for calls carrying per-request options (``tenant_id``, ``claims``,
@@ -287,7 +287,7 @@ class _AsyncSingleFlight:
             return token
         return await self._blocking_refresh(provider)
 
-    async def _fetch_uncached(self, provider: _AsyncProvider) -> AccessTokenInfo:
+    async def fetch_uncached(self, provider: _AsyncProvider) -> AccessTokenInfo:
         """Fetch and validate a token without reading or updating the cache.
 
         Used for calls carrying per-request options (``tenant_id``, ``claims``,
