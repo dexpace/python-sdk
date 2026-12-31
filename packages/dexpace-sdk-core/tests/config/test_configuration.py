@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import inspect
 import os
+import pydoc
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -225,6 +227,36 @@ def test_default_env_is_os_environ(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DEXPACE_TEST_CONFIG_KEY", "value-from-os")
     cfg = Configuration()
     assert cfg.get("DEXPACE_TEST_CONFIG_KEY", None) == "value-from-os"
+
+
+def test_default_env_reads_live_os_environ_after_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = Configuration()
+    monkeypatch.setenv("DEXPACE_LIVE_ENV_KEY", "live-value")
+    assert cfg.get("DEXPACE_LIVE_ENV_KEY", None) == "live-value"
+    assert cfg.env("DEXPACE_LIVE_ENV_KEY") == "live-value"
+
+
+def test_configuration_signature_does_not_leak_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression guard for issue #174: ``Configuration.env`` must not bind
+    # ``os.environ.get`` directly as a field default, otherwise signature and
+    # doc rendering expose every environment variable in the process.
+    canary_key = "CANARY_SECRET_174"
+    canary_val = "canary-secret-value-174"
+    monkeypatch.setenv(canary_key, canary_val)
+    surfaces = (
+        str(inspect.signature(Configuration)),
+        str(inspect.signature(Configuration.__init__)),
+        repr(Configuration),
+        repr(Configuration()),
+        pydoc.plain(pydoc.render_doc(Configuration)),
+    )
+    for surface in surfaces:
+        assert canary_val not in surface
+        assert canary_key not in surface
 
 
 class TestOverrideImmutability:

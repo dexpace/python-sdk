@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import inspect
 import os
+import pydoc
 
 import pytest
 
@@ -653,6 +655,37 @@ class TestOptInEnvironmentResolution:
         assert options is not None
         assert options.host == "env-default"
         assert options.port == 8080
+
+    def test_from_environment_explicit_none_reads_process_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Passing ``env=None`` explicitly resolves the live process environment,
+        # matching an omitted argument.
+        monkeypatch.setenv("HTTPS_PROXY", "http://env-explicit-none:8080")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        options = ProxyOptions.from_environment(env=None)
+        assert options is not None
+        assert options.host == "env-explicit-none"
+        assert options.port == 8080
+
+    def test_from_environment_signature_does_not_leak_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Regression guard for issue #174: the default must not bind
+        # ``os.environ.get``, otherwise ``inspect.signature`` / ``pydoc`` dump
+        # every process environment variable.
+        canary_key = "CANARY_SECRET_174"
+        canary_val = "canary-secret-value-174"
+        monkeypatch.setenv(canary_key, canary_val)
+        surfaces = (
+            str(inspect.signature(ProxyOptions.from_environment)),
+            repr(ProxyOptions.from_environment),
+            pydoc.plain(pydoc.render_doc(ProxyOptions.from_environment)),
+            pydoc.plain(pydoc.render_doc(ProxyOptions)),
+        )
+        for surface in surfaces:
+            assert canary_val not in surface
+            assert canary_key not in surface
 
 
 class TestResolutionNeverThrows:

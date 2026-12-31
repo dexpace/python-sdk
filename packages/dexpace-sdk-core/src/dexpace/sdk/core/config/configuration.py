@@ -59,6 +59,19 @@ EnvSource = Callable[[str], str | None]
 PropertySource = Callable[[str], str | None]
 
 
+def _default_env() -> EnvSource:
+    """Return the live process environment lookup callable.
+
+    Used as a dataclass ``default_factory`` instead of binding ``os.environ.get``
+    as a field default so ``inspect.signature`` and ``pydoc`` never render
+    ``repr(os.environ)``.
+
+    Returns:
+        The ``os.environ.get`` lookup callable.
+    """
+    return os.environ.get
+
+
 def _no_properties(name: str) -> str | None:
     """Default property source: resolve nothing.
 
@@ -131,7 +144,7 @@ class Configuration:
     """
 
     overrides: dict[str, str] = field(default_factory=dict)
-    env: EnvSource = field(default=os.environ.get, repr=False)
+    env: EnvSource = field(default_factory=_default_env, repr=False)
     props: PropertySource = field(default=_no_properties, repr=False)
 
     def __post_init__(self) -> None:

@@ -435,7 +435,7 @@ class ProxyOptions:
         return self.__repr__()
 
     @classmethod
-    def from_environment(cls, env: EnvSource = os.environ.get) -> Self | None:
+    def from_environment(cls, env: EnvSource | None = None) -> Self | None:
         """Resolve proxy settings from environment variables (opt-in).
 
         Environment resolution is opt-in: the plain constructor and matching
@@ -446,14 +446,15 @@ class ProxyOptions:
 
         Args:
             env: Callable mapping a variable name to its value or ``None``.
-                Defaults to ``os.environ.get``; pass a fake mapping's ``get``
-                in tests.
+                Defaults to ``None``, which resolves against ``os.environ.get``;
+                pass a fake mapping's ``get`` in tests.
 
         Returns:
             A populated ``ProxyOptions``, or ``None`` when no proxy is
             configured or the value is unusable.
         """
-        return cls.from_configuration(Configuration(env=env))
+        source = os.environ.get if env is None else env
+        return cls.from_configuration(Configuration(env=source))
 
     @classmethod
     def from_configuration(cls, config: Configuration) -> Self | None:
