@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 import requests
 import requests.adapters
+import urllib3.exceptions
 from urllib3 import HTTPHeaderDict
 
 from dexpace.sdk.core.http.common.headers import Headers
@@ -164,6 +165,19 @@ def _drain_prepared_body(body: object) -> bytes:
     return b"".join(cast("Iterable[bytes]", body))
 
 
+def _declared_content_length(spec: ResponseSpec) -> int | None:
+    if isinstance(spec.status, int) and (100 <= spec.status < 200 or spec.status in (204, 304)):
+        return None
+    for name, value in spec.headers:
+        if name.lower() == "content-length":
+            try:
+                parsed = int(value)
+            except ValueError:
+                return None
+            return parsed if parsed >= 0 else None
+    return None
+
+
 class _SyntheticRaw:
     """A synthetic urllib3-shaped ``.raw`` body for a programmed ``requests.Response``.
 
@@ -179,6 +193,7 @@ class _SyntheticRaw:
         self.version = _PROTOCOL_VERSION.get(spec.protocol, 11)
         source = spec.chunks if spec.stream else ((spec.body,) if spec.body else ())
         self._chunks: deque[bytes] = deque(source)
+        self._expected_length = _declared_content_length(spec)
         self._block_after_chunks = spec.block_after_chunks
         self._released = threading.Event()
         self._closed = False
@@ -186,10 +201,19 @@ class _SyntheticRaw:
 
     def stream(self, _amt: object = None, decode_content: object = None) -> Iterator[bytes]:
         """Yield the programmed chunks, then optionally block until closed."""
+        sent = 0
         while self._chunks and not self._closed:
-            yield self._chunks.popleft()
+            chunk = self._chunks.popleft()
+            sent += len(chunk)
+            yield chunk
         if self._block_after_chunks and not self._closed:
             self._released.wait()
+            return
+        if not self._closed and self._expected_length is not None and sent < self._expected_length:
+            raise urllib3.exceptions.ProtocolError(
+                f"Connection broken: IncompleteRead({sent} bytes read, "
+                f"{self._expected_length - sent} more expected)"
+            )
 
     def release_conn(self) -> None:
         """No-op: there is no real connection pool entry to release."""

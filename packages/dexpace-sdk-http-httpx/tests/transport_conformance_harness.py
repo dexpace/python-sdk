@@ -138,6 +138,19 @@ def _build_httpx_response(
     )
 
 
+def _declared_content_length(spec: ResponseSpec) -> int | None:
+    if isinstance(spec.status, int) and (100 <= spec.status < 200 or spec.status in (204, 304)):
+        return None
+    for name, value in spec.headers:
+        if name.lower() == "content-length":
+            try:
+                parsed = int(value)
+            except ValueError:
+                return None
+            return parsed if parsed >= 0 else None
+    return None
+
+
 class _SyncFakeStream(httpx.SyncByteStream):
     """Programmable native byte stream whose close the battery can observe."""
 
@@ -148,10 +161,20 @@ class _SyncFakeStream(httpx.SyncByteStream):
         self.closed = False
 
     def __iter__(self) -> Iterator[bytes]:
+        sent = 0
         if self._spec.stream:
-            yield from self._spec.chunks
+            for chunk in self._spec.chunks:
+                sent += len(chunk)
+                yield chunk
         else:
+            sent = len(self._spec.body)
             yield self._spec.body
+        declared = _declared_content_length(self._spec)
+        if declared is not None and sent < declared and not self._spec.block_after_chunks:
+            raise httpx.RemoteProtocolError(
+                f"peer closed connection without sending complete message body "
+                f"(received {sent} bytes, expected {declared})"
+            )
 
     def close(self) -> None:
         """Release the native stream. Idempotent."""
@@ -169,15 +192,25 @@ class _AsyncFakeStream(httpx.AsyncByteStream):
         self._released = asyncio.Event()
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
+        sent = 0
         if self._spec.stream:
             for chunk in self._spec.chunks:
+                sent += len(chunk)
                 yield chunk
         else:
+            sent = len(self._spec.body)
             yield self._spec.body
         if self._spec.stream and self._spec.block_after_chunks:
             # Model a producer that would block waiting for more data; only a
             # close (early abandon / cancellation) unblocks it.
             await self._released.wait()
+            return
+        declared = _declared_content_length(self._spec)
+        if declared is not None and sent < declared:
+            raise httpx.RemoteProtocolError(
+                f"peer closed connection without sending complete message body "
+                f"(received {sent} bytes, expected {declared})"
+            )
 
     async def aclose(self) -> None:
         """Release the native stream and unblock the producer. Idempotent."""

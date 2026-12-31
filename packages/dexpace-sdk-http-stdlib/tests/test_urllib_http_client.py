@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import gzip
 import http.client as http_client
 import socketserver
 import threading
@@ -560,3 +561,300 @@ def test_malformed_response_maps_to_service_request_error(garbled_server: str) -
     request = Request(method=Method.GET, url=Url.parse(f"{garbled_server}/"))
     with pytest.raises(ServiceRequestError):
         client.execute(request)
+
+
+@contextlib.contextmanager
+def _raw_response_server(raw: bytes) -> Iterator[str]:
+    """Start a local TCP server that replies with ``raw`` verbatim then closes."""
+
+    class _RawHandler(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            with contextlib.suppress(OSError):
+                self.rfile.readline()
+                while True:
+                    line = self.rfile.readline()
+                    if not line or line in (b"\r\n", b"\n"):
+                        break
+                self.wfile.write(raw)
+                self.wfile.flush()
+
+    server = _TestServer(("127.0.0.1", 0), _RawHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_truncated_content_length_body_bytes_raises() -> None:
+    # Regression for #103: http.client.HTTPResponse.read(amt) returns b"" on
+    # premature EOF without raising IncompleteRead; UrllibHttpClient must
+    # still detect the shortfall and raise ServiceResponseError.
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n" + b"x" * 400
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+    ):
+        response = client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+        assert response.body is not None
+        with pytest.raises(ServiceResponseError, match="expected 1000 bytes, received 400"):
+            response.body.bytes()
+
+
+def test_truncated_content_length_streaming_raises() -> None:
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n" + b"x" * 400
+    received = bytearray()
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+    ):
+        response = client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+        assert response.body is not None
+        with pytest.raises(ServiceResponseError, match="expected 1000 bytes, received 400"):
+            for chunk in response.body.iter_bytes(chunk_size=128):
+                received.extend(chunk)
+    assert len(received) == 400
+
+
+def test_truncated_content_length_zero_bytes_received_raises() -> None:
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n"
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+    ):
+        response = client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+        assert response.body is not None
+        with pytest.raises(ServiceResponseError, match="expected 1000 bytes, received 0"):
+            response.body.bytes()
+
+
+def test_truncated_content_length_on_http_error_status_raises() -> None:
+    # 4xx/5xx responses reach _build_response via urllib's HTTPError branch;
+    # truncation must be caught there too.
+    raw = (
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n" + b"x" * 400
+    )
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+    ):
+        response = client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+        assert response.status is Status.NOT_FOUND
+        assert response.body is not None
+        with pytest.raises(ServiceResponseError, match="expected 1000 bytes, received 400"):
+            response.body.bytes()
+
+
+def test_exact_content_length_bytes_and_streaming_succeed() -> None:
+    payload = b"a" * 1000
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n" + payload
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+    ):
+        req = Request(method=Method.GET, url=Url.parse(f"{base}/"))
+        with client.execute(req) as resp1:
+            assert resp1.body is not None
+            assert resp1.body.bytes() == payload
+        with client.execute(req) as resp2:
+            assert resp2.body is not None
+            assert b"".join(resp2.body.iter_bytes(chunk_size=128)) == payload
+
+
+def test_zero_content_length_succeeds() -> None:
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+        client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))) as response,
+    ):
+        assert response.body is not None
+        assert response.body.bytes() == b""
+
+
+def test_head_with_content_length_and_no_body_succeeds() -> None:
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n"
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+        client.execute(Request(method=Method.HEAD, url=Url.parse(f"{base}/"))) as response,
+    ):
+        assert response.status is Status.OK
+        assert response.body is not None
+        assert response.body.bytes() == b""
+
+
+@pytest.mark.parametrize(
+    ("status_line", "expected_status"),
+    [
+        (b"HTTP/1.1 204 No Content", Status.NO_CONTENT),
+        (b"HTTP/1.1 304 Not Modified", Status.NOT_MODIFIED),
+    ],
+)
+def test_bodyless_status_with_content_length_succeeds(
+    status_line: bytes,
+    expected_status: Status,
+) -> None:
+    raw = status_line + b"\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n"
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+        client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))) as response,
+    ):
+        assert response.status is expected_status
+        assert response.body is not None
+        assert response.body.bytes() == b""
+
+
+def test_informational_1xx_with_content_length_succeeds() -> None:
+    opened = _TrackingResponse(101, headers=[("Content-Length", "1000")], payload=b"")
+    request = Request(method=Method.GET, url=Url.parse("http://127.0.0.1/"))
+    with _urllib_mod._build_response(request, opened) as response:
+        assert int(response.status) == 101
+        assert response.body is not None
+        assert response.body.bytes() == b""
+
+
+def test_chunked_response_without_content_length_succeeds() -> None:
+    raw = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"Connection: close\r\n\r\n"
+        b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    )
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+        client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))) as response,
+    ):
+        assert response.body is not None
+        assert response.body.bytes() == b"hello world"
+
+
+def test_chunked_response_overrides_conflicting_content_length() -> None:
+    # RFC 9112 §6.3: Transfer-Encoding: chunked supersedes Content-Length.
+    raw = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"Content-Length: 1000\r\n"
+        b"Connection: close\r\n\r\n"
+        b"4\r\nabcd\r\n0\r\n\r\n"
+    )
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+        client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))) as response,
+    ):
+        assert response.body is not None
+        assert response.body.bytes() == b"abcd"
+
+
+def test_close_delimited_response_without_content_length_succeeds() -> None:
+    raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nstreamed to eof"
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+        client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))) as response,
+    ):
+        assert response.body is not None
+        assert response.body.bytes() == b"streamed to eof"
+
+
+def test_gzip_content_encoding_matching_wire_length_succeeds() -> None:
+    # UrllibHttpClient serves raw wire bytes without decompressing, so
+    # Content-Length matches the compressed payload length.
+    wire = gzip.compress(b"hello world " * 50)
+    raw = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Encoding: gzip\r\n"
+        b"Content-Length: " + str(len(wire)).encode() + b"\r\n"
+        b"Connection: close\r\n\r\n" + wire
+    )
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+        client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))) as response,
+    ):
+        assert response.body is not None
+        assert response.body.bytes() == wire
+
+
+def test_gzip_content_encoding_truncated_wire_bytes_raises() -> None:
+    wire = gzip.compress(b"hello world " * 50)
+    raw = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Encoding: gzip\r\n"
+        b"Content-Length: " + str(len(wire) + 100).encode() + b"\r\n"
+        b"Connection: close\r\n\r\n" + wire
+    )
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+    ):
+        response = client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+        assert response.body is not None
+        with pytest.raises(ServiceResponseError):
+            response.body.bytes()
+
+
+def test_abandoned_stream_close_does_not_raise_truncation() -> None:
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n" + b"x" * 1000
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+    ):
+        response = client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+        assert response.body is not None
+        first = next(response.body.iter_bytes(chunk_size=128))
+        assert len(first) == 128
+        response.close()
+
+
+def test_read_zero_on_expected_length_stream_does_not_false_eof() -> None:
+    opened = _TrackingResponse(200, headers=[("Content-Length", "5")], payload=b"hello")
+    stream = _urllib_mod._ReadMappingStream(opened, expected_length=5)  # type: ignore[arg-type]
+    assert stream.read(0) == b""
+    assert stream.read(5) == b"hello"
+    assert stream.read(5) == b""
+
+
+@pytest.mark.parametrize("header_value", ["-5", "not-a-number"])
+def test_invalid_or_negative_content_length_reads_to_eof(header_value: str) -> None:
+    raw = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Length: " + header_value.encode() + b"\r\n"
+        b"Connection: close\r\n\r\nhello"
+    )
+    with (
+        _raw_response_server(raw) as base,
+        UrllibHttpClient(timeout=2.0) as client,
+        client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))) as response,
+    ):
+        assert response.body is not None
+        assert response.body.bytes() == b"hello"
+
+
+def test_truncated_stream_closes_underlying_response() -> None:
+    opened = _TrackingResponse(200, headers=[("Content-Length", "1000")], payload=b"x" * 400)
+    request = Request(method=Method.GET, url=Url.parse("http://127.0.0.1/"))
+    response = _urllib_mod._build_response(request, opened)
+    assert response.body is not None
+    with pytest.raises(ServiceResponseError, match="expected 1000 bytes, received 400"):
+        response.body.bytes()
+    assert opened.closed is True
+
+
+def test_unbounded_read_detects_truncation() -> None:
+    opened = _TrackingResponse(200, headers=[("Content-Length", "1000")], payload=b"x" * 400)
+    stream = _urllib_mod._ReadMappingStream(opened, expected_length=1000)  # type: ignore[arg-type]
+    with pytest.raises(ServiceResponseError, match="expected 1000 bytes, received 400"):
+        stream.read()
+    assert opened.closed is True

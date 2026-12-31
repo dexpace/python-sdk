@@ -313,11 +313,33 @@ async def _hold_or_give_up() -> None:
         await asyncio.wait_for(asyncio.Event().wait(), timeout=_SERVER_HOLD_SECONDS)
 
 
+def _declared_content_length(spec: ResponseSpec) -> int | None:
+    if isinstance(spec.status, int) and (100 <= spec.status < 200 or spec.status in (204, 304)):
+        return None
+    for name, value in spec.headers:
+        if name.lower() == "content-length":
+            try:
+                parsed = int(value)
+            except ValueError:
+                return None
+            return parsed if parsed >= 0 else None
+    return None
+
+
 async def _build_response(request: web.Request, spec: ResponseSpec) -> web.StreamResponse:
     """Serve ``spec`` as a real HTTP/1.1 response (buffered or streamed)."""
     status = spec.status
     assert isinstance(status, int)  # non-numeric statuses use the stub path
     headers = list(spec.headers)
+    declared = _declared_content_length(spec)
+    if not spec.stream and declared is not None and declared > len(spec.body):
+        response = web.StreamResponse(status=status, reason=spec.reason, headers=headers)
+        await response.prepare(request)
+        if spec.body:
+            await response.write(spec.body)
+        if request.transport is not None:
+            request.transport.close()
+        return response
     if not spec.stream:
         return web.Response(status=status, reason=spec.reason, headers=headers, body=spec.body)
     response = web.StreamResponse(status=status, reason=spec.reason, headers=headers)

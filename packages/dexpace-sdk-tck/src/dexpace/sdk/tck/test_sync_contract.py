@@ -546,6 +546,23 @@ def test_unsupported_proxy_feature_is_discoverable(sync_harness: SyncTransportHa
     assert "scheme:socks5" in unsupported
 
 
+def test_truncated_content_length_raises_service_response_error(
+    sync_harness: SyncTransportHarness,
+) -> None:
+    """A response ending before its declared Content-Length must raise ServiceResponseError."""
+    sync_harness.expect_response(
+        200,
+        headers=[("Content-Length", "1000")],
+        body=b"x" * 400,
+    )
+    with (
+        pytest.raises(ServiceResponseError),
+        sync_harness.new_client().execute(_get()) as response,
+    ):
+        assert response.body is not None
+        response.body.bytes()
+
+
 class _FailingBody(RequestBody):
     """A request body whose buffering fails partway, to prove clean failure."""
 
