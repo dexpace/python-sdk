@@ -134,8 +134,11 @@ async def test_caller_host_header_is_preserved() -> None:
     try:
         request = Request(method=Method.GET, url=Url.parse(f"{base}/"))
         request = request.with_header("Host", "virtual.example.com")
-        async with AsyncioHttpClient(timeout=5.0) as client:
-            await client.execute(request)
+        async with (
+            AsyncioHttpClient(timeout=5.0) as client,
+            await client.execute(request),
+        ):
+            pass
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(gen)
@@ -155,9 +158,13 @@ async def test_partial_body_maps_to_service_response_error() -> None:
     gen = _serve(short_body)
     base = await anext(gen)
     try:
-        async with AsyncioHttpClient(timeout=5.0) as client:
+        async with (
+            AsyncioHttpClient(timeout=5.0) as client,
+            await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))) as response,
+        ):
+            assert response.body is not None
             with pytest.raises(ServiceResponseError):
-                await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+                await response.body.bytes()
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(gen)
@@ -236,8 +243,11 @@ async def test_host_header_includes_non_default_port() -> None:
     base = await anext(gen)
     port = base.rsplit(":", 1)[1]
     try:
-        async with AsyncioHttpClient(timeout=5.0) as client:
-            await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+        async with (
+            AsyncioHttpClient(timeout=5.0) as client,
+            await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))),
+        ):
+            pass
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(gen)
@@ -252,8 +262,11 @@ async def test_empty_post_body_sends_content_length_zero() -> None:
     gen = _serve(await _collect_head(sink))
     base = await anext(gen)
     try:
-        async with AsyncioHttpClient(timeout=5.0) as client:
-            await client.execute(Request(method=Method.POST, url=Url.parse(f"{base}/")))
+        async with (
+            AsyncioHttpClient(timeout=5.0) as client,
+            await client.execute(Request(method=Method.POST, url=Url.parse(f"{base}/"))),
+        ):
+            pass
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(gen)
@@ -267,8 +280,11 @@ async def test_empty_get_omits_content_length() -> None:
     gen = _serve(await _collect_head(sink))
     base = await anext(gen)
     try:
-        async with AsyncioHttpClient(timeout=5.0) as client:
-            await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+        async with (
+            AsyncioHttpClient(timeout=5.0) as client,
+            await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))),
+        ):
+            pass
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(gen)
@@ -280,14 +296,17 @@ async def test_post_with_body_sets_content_length() -> None:
     gen = _serve(await _collect_head(sink))
     base = await anext(gen)
     try:
-        async with AsyncioHttpClient(timeout=5.0) as client:
+        async with (
+            AsyncioHttpClient(timeout=5.0) as client,
             await client.execute(
                 Request(
                     method=Method.POST,
                     url=Url.parse(f"{base}/"),
                     body=RequestBody.from_string("hello"),
                 )
-            )
+            ),
+        ):
+            pass
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(gen)
@@ -307,8 +326,10 @@ async def test_plain_http_ignores_supplied_ssl_context() -> None:
     base = await anext(gen)
     ctx = ssl.create_default_context()
     try:
-        async with AsyncioHttpClient(timeout=5.0, ssl_context=ctx) as client:
-            response = await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+        async with (
+            AsyncioHttpClient(timeout=5.0, ssl_context=ctx) as client,
+            await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))) as response,
+        ):
             assert response.status is Status.OK
     finally:
         with pytest.raises(StopAsyncIteration):
@@ -501,14 +522,17 @@ async def test_content_type_derived_from_body_media_type() -> None:
     gen = _serve(await _collect_head(sink))
     base = await anext(gen)
     try:
-        async with AsyncioHttpClient(timeout=5.0) as client:
+        async with (
+            AsyncioHttpClient(timeout=5.0) as client,
             await client.execute(
                 Request(
                     method=Method.POST,
                     url=Url.parse(f"{base}/"),
                     body=RequestBody.from_bytes(b"{}", MediaType.of("application", "json")),
                 )
-            )
+            ),
+        ):
+            pass
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(gen)
@@ -520,7 +544,8 @@ async def test_explicit_content_type_is_authoritative() -> None:
     gen = _serve(await _collect_head(sink))
     base = await anext(gen)
     try:
-        async with AsyncioHttpClient(timeout=5.0) as client:
+        async with (
+            AsyncioHttpClient(timeout=5.0) as client,
             await client.execute(
                 Request(
                     method=Method.POST,
@@ -528,7 +553,9 @@ async def test_explicit_content_type_is_authoritative() -> None:
                     headers=Headers([("Content-Type", "text/plain")]),
                     body=RequestBody.from_bytes(b"{}", MediaType.of("application", "json")),
                 )
-            )
+            ),
+        ):
+            pass
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(gen)
@@ -543,7 +570,8 @@ async def test_stale_content_length_header_is_recomputed() -> None:
     gen = _serve(await _collect_head(sink))
     base = await anext(gen)
     try:
-        async with AsyncioHttpClient(timeout=5.0) as client:
+        async with (
+            AsyncioHttpClient(timeout=5.0) as client,
             await client.execute(
                 Request(
                     method=Method.POST,
@@ -551,7 +579,9 @@ async def test_stale_content_length_header_is_recomputed() -> None:
                     headers=Headers([("Content-Length", "999")]),
                     body=RequestBody.from_bytes(b"hello world"),
                 )
-            )
+            ),
+        ):
+            pass
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(gen)
@@ -599,8 +629,10 @@ async def test_response_content_type_is_parsed() -> None:
     gen = _serve(json_response)
     base = await anext(gen)
     try:
-        async with AsyncioHttpClient(timeout=5.0) as client:
-            response = await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+        async with (
+            AsyncioHttpClient(timeout=5.0) as client,
+            await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))) as response,
+        ):
             body = response.body
             assert body is not None
             assert body.media_type() == MediaType.of("application", "json")
@@ -661,11 +693,99 @@ async def test_malformed_inbound_header_dropped_others_preserved() -> None:
     gen = _serve(malformed)
     base = await anext(gen)
     try:
-        async with AsyncioHttpClient(timeout=5.0) as client:
-            response = await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/")))
+        async with (
+            AsyncioHttpClient(timeout=5.0) as client,
+            await client.execute(Request(method=Method.GET, url=Url.parse(f"{base}/"))) as response,
+        ):
             assert response.headers.get("x-good") == "ok"
             assert response.headers.get("x-after") == "yes"
             assert "bad name" not in response.headers.names()
+    finally:
+        with pytest.raises(StopAsyncIteration):
+            await anext(gen)
+
+
+@pytest.mark.parametrize("with_length", [False, True])
+async def test_sse_events_arrive_incrementally(with_length: bool) -> None:
+    """SSE events arrive before EOF for AsyncioHttpClient (#151)."""
+    from dexpace.sdk.core.http.sse import AsyncSseConnection
+
+    ack = asyncio.Event()
+
+    async def sse_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await _read_request_head(reader)
+        payloads = [b"data: 0\n\n", b"data: 1\n\n"]
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+        if with_length:
+            head += f"Content-Length: {sum(len(p) for p in payloads)}\r\n".encode()
+        head += b"Connection: close\r\n\r\n"
+        writer.write(head)
+        await writer.drain()
+        for idx, chunk in enumerate(payloads):
+            if idx > 0:
+                try:
+                    await asyncio.wait_for(ack.wait(), timeout=2.0)
+                except TimeoutError:
+                    writer.close()
+                    return
+            writer.write(chunk)
+            await writer.drain()
+        writer.close()
+
+    gen = _serve(sse_server)
+    base = await anext(gen)
+    try:
+        request = Request(method=Method.GET, url=Url.parse(f"{base}/"))
+        received: list[str] = []
+        async with (
+            AsyncioHttpClient(timeout=2.0) as client,
+            AsyncSseConnection(
+                client.execute, request, default_retry=0.01, max_reconnects=0
+            ) as events,
+        ):
+            async for event in events:
+                received.append(event.data)
+                if len(received) == 1:
+                    ack.set()
+                elif len(received) == 2:
+                    break
+        assert received == ["0", "1"]
+    finally:
+        ack.set()
+        with pytest.raises(StopAsyncIteration):
+            await anext(gen)
+
+
+@pytest.mark.parametrize(
+    ("method", "status_line"),
+    [
+        (Method.HEAD, b"HTTP/1.1 200 OK"),
+        (Method.GET, b"HTTP/1.1 204 No Content"),
+        (Method.GET, b"HTTP/1.1 304 Not Modified"),
+    ],
+)
+async def test_bodyless_responses_with_content_length_return_empty_body(
+    method: Method,
+    status_line: bytes,
+) -> None:
+    """HEAD, 204, and 304 responses carry no wire body even with Content-Length."""
+
+    async def bodyless(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await _read_request_head(reader)
+        writer.write(status_line + b"\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    gen = _serve(bodyless)
+    base = await anext(gen)
+    try:
+        async with (
+            AsyncioHttpClient(timeout=2.0) as client,
+            await client.execute(Request(method=method, url=Url.parse(f"{base}/"))) as response,
+        ):
+            assert response.headers.get("content-length") == "1000"
+            assert response.body is not None
+            assert await response.body.bytes() == b""
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(gen)

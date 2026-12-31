@@ -209,19 +209,19 @@ class _HttpxStreamAdapter:
 
     __slots__ = ("_buffer", "_chunks", "_closed", "_exhausted", "_response")
 
-    def __init__(self, response: httpx.Response, chunk_size: int) -> None:
+    def __init__(self, response: httpx.Response) -> None:
         self._response = response
-        self._chunks = response.iter_bytes(chunk_size=chunk_size)
+        self._chunks = response.iter_bytes()
         self._buffer = bytearray()
         self._exhausted = False
         self._closed = False
 
     def read(self, size: int = -1) -> bytes:
-        if self._closed:
+        if self._closed or size == 0:
             return b""
         if size < 0:
             return self._read_all()
-        while len(self._buffer) < size and not self._exhausted:
+        while not self._buffer and not self._exhausted:
             self._pump()
         if not self._buffer:
             return b""
@@ -298,7 +298,7 @@ def _build_response(request: Request, httpx_response: httpx.Response) -> Respons
     except _AdaptationError as err:
         httpx_response.close()
         raise ServiceResponseError(str(err), error=err) from err
-    stream = _HttpxStreamAdapter(httpx_response, _DEFAULT_CHUNK_SIZE)
+    stream = _HttpxStreamAdapter(httpx_response)
     content_length = _content_length(httpx_response)
     body: Any = ResponseBody.from_stream(stream, content_length=content_length)  # type: ignore[arg-type]
     return Response(

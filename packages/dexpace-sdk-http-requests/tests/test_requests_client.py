@@ -934,3 +934,98 @@ def test_native_retries_are_disabled_behaviorally(
     with client, pytest.raises(ServiceRequestError):
         client.execute(request)
     assert server.hits == 1
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_real_socket_sse_events_arrive_incrementally(chunked: bool) -> None:
+    """Real socket SSE events arrive before EOF for both close and chunked framing (#151)."""
+    import socket
+
+    from dexpace.sdk.core.http.sse import SseConnection
+
+    ack = threading.Event()
+    srv = socket.create_server(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+
+    def _serve() -> None:
+        conn, _ = srv.accept()
+        with conn:
+            conn.recv(65536)
+            if chunked:
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                for n in range(2):
+                    if n > 0 and not ack.wait(timeout=2.0):
+                        return
+                    payload = f"data: {n}\n\n".encode()
+                    conn.sendall(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+                conn.sendall(b"0\r\n\r\n")
+            else:
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                for n in range(2):
+                    if n > 0 and not ack.wait(timeout=2.0):
+                        return
+                    conn.sendall(f"data: {n}\n\n".encode())
+
+    worker = threading.Thread(target=_serve, daemon=True)
+    worker.start()
+    try:
+        request = Request(method=Method.GET, url=Url.parse(f"http://127.0.0.1:{port}/"))
+        received: list[str] = []
+        with (
+            RequestsHttpClient(timeout=2.0) as client,
+            SseConnection(client.execute, request, default_retry=0.01, max_reconnects=0) as events,
+        ):
+            for event in events:
+                received.append(event.data)
+                if len(received) == 1:
+                    ack.set()
+                elif len(received) == 2:
+                    break
+        assert received == ["0", "1"]
+    finally:
+        ack.set()
+        worker.join(timeout=2.0)
+        srv.close()
+
+
+def test_real_socket_gzip_decoded_through_read1() -> None:
+    """Non-chunked gzip response still decodes cleanly through urllib3 read1 (#151)."""
+    import gzip
+    import socket
+
+    compressed = gzip.compress(b"hello compressed streaming world")
+    srv = socket.create_server(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+
+    def _serve() -> None:
+        conn, _ = srv.accept()
+        with conn:
+            conn.recv(65536)
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Encoding: gzip\r\n"
+                b"Content-Length: "
+                + str(len(compressed)).encode()
+                + b"\r\nConnection: close\r\n\r\n"
+                + compressed
+            )
+
+    worker = threading.Thread(target=_serve, daemon=True)
+    worker.start()
+    try:
+        request = Request(method=Method.GET, url=Url.parse(f"http://127.0.0.1:{port}/"))
+        with RequestsHttpClient(timeout=2.0) as client, client.execute(request) as response:
+            assert response.body is not None
+            assert response.body.bytes() == b"hello compressed streaming world"
+    finally:
+        worker.join(timeout=2.0)
+        srv.close()

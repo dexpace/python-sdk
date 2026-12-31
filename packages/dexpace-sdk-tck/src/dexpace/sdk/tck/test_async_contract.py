@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import threading
 from typing import TYPE_CHECKING
 
 import pytest
@@ -31,6 +32,7 @@ from dexpace.sdk.core.http.common import Url
 from dexpace.sdk.core.http.common.media_type import MediaType
 from dexpace.sdk.core.http.request import Method, Request, RequestBody
 from dexpace.sdk.core.http.response import AsyncResponse, Status
+from dexpace.sdk.core.http.sse import AsyncSseConnection
 
 if TYPE_CHECKING:
     from .harness import AsyncTransportHarness
@@ -265,6 +267,32 @@ async def test_cancellation_releases_native_via_shielded_close(
     # The shielded close in the body iterator releases the native resource even
     # though the consuming task was cancelled mid-stream.
     assert async_harness.native_responses()[-1].closed is True
+
+
+async def test_streamed_events_arrive_incrementally(async_harness: AsyncTransportHarness) -> None:
+    """Server waits for event 1 to be received before sending event 2 (#151)."""
+    if not async_harness.supports_streaming:
+        pytest.skip("harness cannot produce a streamed response body")
+    chunk_ack = threading.Event()
+    async_harness.expect_response(
+        200,
+        headers=[("Content-Type", "text/event-stream")],
+        stream=True,
+        chunks=[b"data: 0\n\n", b"data: 1\n\n"],
+        chunk_ack=chunk_ack,
+    )
+    client = async_harness.new_async_client()
+    received: list[str] = []
+    async with AsyncSseConnection(
+        client.execute, _get(), default_retry=0.01, max_reconnects=0
+    ) as events:
+        async for event in events:
+            received.append(event.data)
+            if len(received) == 1:
+                chunk_ack.set()
+            elif len(received) == 2:
+                break
+    assert received == ["0", "1"]
 
 
 # --------------------------------------------------------------------------- #

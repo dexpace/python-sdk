@@ -12,6 +12,7 @@ harness (see ``conftest.py``), with no change to any test body below.
 from __future__ import annotations
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,6 +33,7 @@ from dexpace.sdk.core.http.common.headers import Headers
 from dexpace.sdk.core.http.common.media_type import MediaType
 from dexpace.sdk.core.http.request import Method, Request, RequestBody
 from dexpace.sdk.core.http.response import Response, Status
+from dexpace.sdk.core.http.sse import SseConnection
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -420,6 +422,30 @@ def test_abandoned_stream_releases_producer(sync_harness: SyncTransportHarness) 
     assert first  # consumed one chunk, then abandon the subscription
     response.close()
     assert sync_harness.native_responses()[-1].closed is True
+
+
+def test_streamed_events_arrive_incrementally(sync_harness: SyncTransportHarness) -> None:
+    """Server waits for event 1 to be received before sending event 2 (#151)."""
+    if not sync_harness.supports_streaming:
+        pytest.skip("harness cannot produce a streamed response body")
+    chunk_ack = threading.Event()
+    sync_harness.expect_response(
+        200,
+        headers=[("Content-Type", "text/event-stream")],
+        stream=True,
+        chunks=[b"data: 0\n\n", b"data: 1\n\n"],
+        chunk_ack=chunk_ack,
+    )
+    client = sync_harness.new_client()
+    received: list[str] = []
+    with SseConnection(client.execute, _get(), default_retry=0.01, max_reconnects=0) as events:
+        for event in events:
+            received.append(event.data)
+            if len(received) == 1:
+                chunk_ack.set()
+            elif len(received) == 2:
+                break
+    assert received == ["0", "1"]
 
 
 # --------------------------------------------------------------------------- #

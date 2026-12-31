@@ -149,7 +149,14 @@ class _SyncFakeStream(httpx.SyncByteStream):
 
     def __iter__(self) -> Iterator[bytes]:
         if self._spec.stream:
-            yield from self._spec.chunks
+            for idx, chunk in enumerate(self._spec.chunks):
+                if (
+                    idx > 0
+                    and self._spec.chunk_ack is not None
+                    and not self._spec.chunk_ack.is_set()
+                ):
+                    return
+                yield chunk
         else:
             yield self._spec.body
 
@@ -170,7 +177,13 @@ class _AsyncFakeStream(httpx.AsyncByteStream):
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         if self._spec.stream:
-            for chunk in self._spec.chunks:
+            for idx, chunk in enumerate(self._spec.chunks):
+                if (
+                    idx > 0
+                    and self._spec.chunk_ack is not None
+                    and not self._spec.chunk_ack.is_set()
+                ):
+                    return
                 yield chunk
         else:
             yield self._spec.body

@@ -141,6 +141,17 @@ Changed).
   `asyncio_http_client`). Both now raise a `ServiceResponseError` worded
   `Invalid status code: …` for a status outside 100–599, matching the other
   adapters.
+- **Incremental response streaming** (`http.stdlib.urllib_http_client`,
+  `http.stdlib.asyncio_http_client`, `http.httpx`, `http.requests`). Response
+  stream adapters no longer wait to fill a 64 KiB read buffer or reach EOF
+  before yielding bytes: `UrllibHttpClient` uses `read1` (falling back to `read`
+  on `HTTPError`), `HttpxHttpClient` / `AsyncHttpxHttpClient` stream via
+  `iter_bytes()` / `aiter_bytes()` without a chunk-size buffer,
+  `RequestsHttpClient` streams non-chunked urllib3 responses via `raw.read1` and
+  chunked responses via `iter_content(chunk_size=None)`, and `AsyncioHttpClient`
+  streams lazily off `asyncio.StreamReader` instead of buffering the full body
+  in `execute()`. Server-Sent Events now arrive as soon as the server sends them
+  across all six transports.
 
 ### Verified
 

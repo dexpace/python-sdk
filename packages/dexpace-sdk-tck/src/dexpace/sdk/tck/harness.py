@@ -30,6 +30,7 @@ forcing every harness to model every native quirk.
 
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -78,6 +79,10 @@ class ResponseSpec:
         block_after_chunks: When true, the streaming producer blocks after
             yielding ``chunks`` instead of ending — used to prove that an
             abandoned or cancelled subscription unblocks the producer.
+        chunk_ack: Optional gate waited on after the first streamed chunk
+            before releasing subsequent chunks. If the transport buffers
+            instead of delivering the first chunk promptly, the gate is never
+            set and subsequent chunks are withheld.
     """
 
     status: int | str = 200
@@ -88,6 +93,7 @@ class ResponseSpec:
     stream: bool = False
     chunks: Sequence[bytes] = ()
     block_after_chunks: bool = False
+    chunk_ack: threading.Event | None = None
 
 
 @dataclass(frozen=True)
@@ -311,6 +317,7 @@ class _BaseHarness(ABC):
         stream: bool = False,
         chunks: Sequence[bytes] = (),
         block_after_chunks: bool = False,
+        chunk_ack: threading.Event | None = None,
     ) -> None:
         """Program a native response for the next exchange."""
         self.expect(
@@ -324,6 +331,7 @@ class _BaseHarness(ABC):
                     stream=stream,
                     chunks=tuple(chunks),
                     block_after_chunks=block_after_chunks,
+                    chunk_ack=chunk_ack,
                 )
             )
         )

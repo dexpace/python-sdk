@@ -149,9 +149,11 @@ class AsyncioHttpClient:
         timeout = request.timeout if request.timeout is not None else self.timeout
         host, port, secure, path = _split_url(request.url)
         reader, writer = await self._open(host, port, secure, timeout)
+        handed_off = False
         try:
             await self._send(writer, request, host, port, secure, path)
-            return await self._read(reader, request, timeout)
+            response, handed_off = await self._read(reader, writer, request, host, port, timeout)
+            return response
         except TimeoutError as err:
             # The connection was established (``_open`` already maps connect
             # timeouts), so a timeout here is a read/write-phase stall.
@@ -159,8 +161,8 @@ class AsyncioHttpClient:
                 f"Read from {host}:{port} timed out", error=err
             ) from err
         except (asyncio.IncompleteReadError, ValueError) as err:
-            # Mid-body drop (``readexactly``) or an over-limit line
-            # (``readline`` re-raises ``LimitOverrunError`` as ``ValueError``).
+            # Mid-body drop or an over-limit line (``readline`` re-raises
+            # ``LimitOverrunError`` as ``ValueError``).
             raise ServiceResponseError(
                 f"Reading response from {host}:{port} failed: {err}", error=err
             ) from err
@@ -178,9 +180,8 @@ class AsyncioHttpClient:
                 f"Exchange with {host}:{port} failed: {err}", error=err
             ) from err
         finally:
-            writer.close()
-            with contextlib.suppress(ConnectionError, OSError):
-                await writer.wait_closed()
+            if not handed_off:
+                await _close_writer(writer)
 
     async def aclose(self) -> None:
         self._closed = True
@@ -267,9 +268,12 @@ class AsyncioHttpClient:
     async def _read(
         self,
         reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
         request: Request,
+        host: str,
+        port: int,
         timeout: float,
-    ) -> AsyncResponse:
+    ) -> tuple[AsyncResponse, bool]:
         status_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
         if not status_line:
             raise ServiceResponseError("Empty response from server")
@@ -280,49 +284,22 @@ class AsyncioHttpClient:
         status = _parse_status(parts[1])
         reason = (parts[2] or None) if len(parts) > 2 else None
         headers = await self._read_headers(reader, timeout)
-        body_bytes = await self._read_body(reader, headers, timeout)
-        return AsyncResponse(
+        if _is_chunked(headers):
+            raise ServiceResponseError(
+                "Transfer-Encoding: chunked responses are not supported by this transport"
+            )
+        body, handed_off = _build_response_body(
+            reader, writer, request, status, headers, host, port, timeout
+        )
+        response = AsyncResponse(
             request=request,
             protocol=protocol,
             status=status,
             headers=headers,
             reason=reason,
-            body=AsyncResponseBody.from_bytes(body_bytes, media_type=_inbound_media_type(headers)),
+            body=body,
         )
-
-    async def _read_body(
-        self, reader: asyncio.StreamReader, headers: Headers, timeout: float
-    ) -> bytes:
-        """Read the response body, honouring the response's framing.
-
-        ``Transfer-Encoding: chunked`` is rejected loudly (this reference
-        client cannot dechunk). With a ``Content-Length`` the exact byte count
-        is read; without one the body is connection-close framed — the adapter
-        forced ``Connection: close``, so reading to EOF is correct.
-
-        Args:
-            reader: The connection's stream reader.
-            headers: The parsed response headers.
-            timeout: The effective per-call timeout for this read.
-
-        Returns:
-            The raw response body bytes.
-
-        Raises:
-            ServiceResponseError: On a chunked response or a truncated body.
-        """
-        if _is_chunked(headers):
-            raise ServiceResponseError(
-                "Transfer-Encoding: chunked responses are not supported by this transport"
-            )
-        content_length = _content_length(headers)
-        if content_length is None:
-            # No Content-Length: connection-close framed. Read to EOF.
-            return await asyncio.wait_for(reader.read(), timeout=timeout)
-        return await asyncio.wait_for(
-            reader.readexactly(content_length) if content_length > 0 else _empty(),
-            timeout=timeout,
-        )
+        return response, handed_off
 
     async def _read_headers(self, reader: asyncio.StreamReader, timeout: float) -> Headers:
         """Read response header lines, dropping malformed names defensively.
@@ -371,6 +348,43 @@ def _inbound_media_type(headers: Headers) -> MediaType | None:
         return MediaType.parse(raw)
     except ValueError:
         return None
+
+
+def _is_bodyless_response(request: Request, status: Status) -> bool:
+    """Return whether RFC 9112 §6.3 forbids a message body for this exchange."""
+    code = int(status)
+    return str(request.method).upper() == "HEAD" or 100 <= code < 200 or code in (204, 304)
+
+
+def _build_response_body(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    request: Request,
+    status: Status,
+    headers: Headers,
+    host: str,
+    port: int,
+    timeout: float,
+) -> tuple[AsyncResponseBody, bool]:
+    """Construct the response body and report whether connection ownership transferred."""
+    content_length = _content_length(headers)
+    media_type = _inbound_media_type(headers)
+    if content_length == 0 or _is_bodyless_response(request, status):
+        return AsyncResponseBody.from_bytes(b"", media_type=media_type), False
+    stream = _AsyncioStreamAdapter(
+        reader,
+        writer,
+        content_length=content_length,
+        timeout=timeout,
+        host=host,
+        port=port,
+    )
+    body = AsyncResponseBody.from_async_stream(
+        stream,
+        content_length=-1 if content_length is None else content_length,
+        media_type=media_type,
+    )
+    return body, True
 
 
 def _split_url(url: Url) -> tuple[str, int, bool, str]:
@@ -486,8 +500,94 @@ def _content_length(headers: Headers) -> int | None:
         raise ServiceResponseError(f"Invalid Content-Length: {raw!r}", error=err) from err
 
 
-async def _empty() -> bytes:
-    return b""
+async def _close_writer(writer: asyncio.StreamWriter) -> None:
+    """Close ``writer`` and wait for teardown, suppressing socket errors."""
+    writer.close()
+    with contextlib.suppress(ConnectionError, OSError):
+        await writer.wait_closed()
+
+
+class _AsyncioStreamAdapter:
+    """``SupportsAsyncRead`` adapter streaming bytes off an ``asyncio.StreamReader``.
+
+    Owns the underlying ``asyncio.StreamWriter`` and closes it once EOF is
+    reached, an error occurs, or ``close()`` is called. Honours a declared
+    ``Content-Length`` (raising ``ServiceResponseError`` on premature EOF) as
+    well as connection-close framing.
+    """
+
+    __slots__ = ("_closed", "_host", "_port", "_reader", "_remaining", "_timeout", "_writer")
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        content_length: int | None,
+        timeout: float,
+        host: str,
+        port: int,
+    ) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._remaining = content_length
+        self._timeout = timeout
+        self._host = host
+        self._port = port
+        self._closed = False
+
+    async def read(self, size: int = -1) -> bytes:
+        if self._closed or size == 0:
+            return b""
+        if self._remaining == 0:
+            await self.close()
+            return b""
+        if size < 0:
+            return await self._read_all()
+        limit = min(size, self._remaining) if self._remaining is not None else size
+        chunk = await self._read_chunk(limit)
+        if not chunk:
+            remaining = self._remaining
+            await self.close()
+            if remaining is not None and remaining > 0:
+                raise ServiceResponseError(
+                    f"Reading response from {self._host}:{self._port} failed: "
+                    f"truncated body ({remaining} bytes remaining)"
+                )
+            return b""
+        if self._remaining is not None:
+            self._remaining -= len(chunk)
+            if self._remaining == 0:
+                await self.close()
+        return chunk
+
+    async def _read_all(self) -> bytes:
+        parts: list[bytes] = []
+        while True:
+            chunk = await self.read(65536)
+            if not chunk:
+                return b"".join(parts)
+            parts.append(chunk)
+
+    async def _read_chunk(self, limit: int) -> bytes:
+        try:
+            return await asyncio.wait_for(self._reader.read(limit), timeout=self._timeout)
+        except TimeoutError as err:
+            await self.close()
+            raise ServiceResponseTimeoutError(
+                f"Read from {self._host}:{self._port} timed out", error=err
+            ) from err
+        except OSError as err:
+            await self.close()
+            raise ServiceResponseError(
+                f"Reading response from {self._host}:{self._port} failed: {err}", error=err
+            ) from err
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        await _close_writer(self._writer)
 
 
 __all__ = ["AsyncioHttpClient"]

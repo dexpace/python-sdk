@@ -322,7 +322,13 @@ async def _build_response(request: web.Request, spec: ResponseSpec) -> web.Strea
         return web.Response(status=status, reason=spec.reason, headers=headers, body=spec.body)
     response = web.StreamResponse(status=status, reason=spec.reason, headers=headers)
     await response.prepare(request)
-    for chunk in spec.chunks:
+    for idx, chunk in enumerate(spec.chunks):
+        if (
+            idx > 0
+            and spec.chunk_ack is not None
+            and not await asyncio.to_thread(spec.chunk_ack.wait, 2.0)
+        ):
+            break
         await response.write(chunk)
     if spec.block_after_chunks:
         await _hold_or_give_up()

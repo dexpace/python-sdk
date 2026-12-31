@@ -152,11 +152,12 @@ class _AdaptationError(Exception):
 class _SyncNativeResponse:
     """A programmable native response whose close the battery can observe."""
 
-    __slots__ = ("_chunks", "closed", "spec")
+    __slots__ = ("_chunks", "_emitted", "closed", "spec")
 
     def __init__(self, spec: ResponseSpec) -> None:
         self.spec = spec
         self.closed = False
+        self._emitted = 0
         source = spec.chunks if spec.stream else (spec.body,)
         self._chunks: deque[bytes] = deque(source)
 
@@ -164,6 +165,13 @@ class _SyncNativeResponse:
         """Pop the next body chunk, or ``None`` once exhausted/closed."""
         if self.closed or not self._chunks:
             return None
+        if (
+            self._emitted > 0
+            and self.spec.chunk_ack is not None
+            and not self.spec.chunk_ack.is_set()
+        ):
+            return None
+        self._emitted += 1
         return self._chunks.popleft()
 
     def close(self) -> None:
@@ -174,11 +182,12 @@ class _SyncNativeResponse:
 class _AsyncNativeResponse:
     """Async twin of `_SyncNativeResponse`, with a blockable producer."""
 
-    __slots__ = ("_chunks", "_released", "closed", "spec")
+    __slots__ = ("_chunks", "_emitted", "_released", "closed", "spec")
 
     def __init__(self, spec: ResponseSpec) -> None:
         self.spec = spec
         self.closed = False
+        self._emitted = 0
         source = spec.chunks if spec.stream else (spec.body,)
         self._chunks: deque[bytes] = deque(source)
         self._released = asyncio.Event()
@@ -188,6 +197,13 @@ class _AsyncNativeResponse:
         if self.closed:
             return None
         if self._chunks:
+            if (
+                self._emitted > 0
+                and self.spec.chunk_ack is not None
+                and not self.spec.chunk_ack.is_set()
+            ):
+                return None
+            self._emitted += 1
             return self._chunks.popleft()
         if self.spec.block_after_chunks:
             # Model a producer that would block waiting for more data; only a
@@ -213,18 +229,25 @@ class _SyncNativeReader:
 
     def read(self, size: int = -1) -> bytes:
         """Read up to ``size`` bytes (all when ``size`` < 0); ``b""`` at EOF."""
-        target = None if size < 0 else size
-        while (target is None or len(self._buf) < target) and not self._done:
+        if size == 0:
+            return b""
+        if size < 0:
+            while not self._done:
+                chunk = self._native.next_chunk()
+                if chunk is None:
+                    self._done = True
+                    break
+                self._buf.extend(chunk)
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        while not self._buf and not self._done:
             chunk = self._native.next_chunk()
             if chunk is None:
                 self._done = True
                 break
             self._buf.extend(chunk)
-        if target is None:
-            out = bytes(self._buf)
-            self._buf.clear()
-            return out
-        take = min(target, len(self._buf))
+        take = min(size, len(self._buf))
         out = bytes(self._buf[:take])
         del self._buf[:take]
         return out
@@ -246,18 +269,25 @@ class _AsyncNativeReader:
 
     async def read(self, size: int = -1) -> bytes:
         """Read up to ``size`` bytes (all when ``size`` < 0); ``b""`` at EOF."""
-        target = None if size < 0 else size
-        while (target is None or len(self._buf) < target) and not self._done:
+        if size == 0:
+            return b""
+        if size < 0:
+            while not self._done:
+                chunk = await self._native.next_chunk()
+                if chunk is None:
+                    self._done = True
+                    break
+                self._buf.extend(chunk)
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        while not self._buf and not self._done:
             chunk = await self._native.next_chunk()
             if chunk is None:
                 self._done = True
                 break
             self._buf.extend(chunk)
-        if target is None:
-            out = bytes(self._buf)
-            self._buf.clear()
-            return out
-        take = min(target, len(self._buf))
+        take = min(size, len(self._buf))
         out = bytes(self._buf[:take])
         del self._buf[:take]
         return out
