@@ -370,6 +370,20 @@ async def test_timeout_configured_per_phase_so_connect_is_distinguishable() -> N
     assert cfg.total is None
 
 
+async def test_request_timeout_overrides_client_timeout() -> None:
+    """A per-request timeout wins over the constructor's default."""
+    session = _CaptureTimeoutSession()
+    client = AiohttpHttpClient(timeout=5.0, session=session)  # type: ignore[arg-type]
+    request = Request(method=Method.GET, url=Url.parse("http://example.test/"), timeout=0.2)
+    with pytest.raises(ServiceRequestTimeoutError):
+        await client.execute(request)
+    cfg = session.captured
+    assert cfg is not None
+    assert cfg.sock_connect == 0.2
+    assert cfg.sock_read == 0.2
+    assert cfg.total is None
+
+
 async def test_read_timeout_maps_to_response_timeout(base_url: str) -> None:
     """A read-phase (sock_read) timeout maps to ServiceResponseTimeoutError."""
     async with AiohttpHttpClient(timeout=0.25) as client:

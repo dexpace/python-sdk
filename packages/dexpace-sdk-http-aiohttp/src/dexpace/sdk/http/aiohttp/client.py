@@ -96,9 +96,10 @@ class AiohttpHttpClient:
         # and ``SocketTimeoutError`` for a read-phase stall. This keeps the
         # connect -> request-error / read -> response-error split consistent
         # with the other transports, which all use per-operation timeouts.
+        limit = request.timeout if request.timeout is not None else self.timeout
         timeout_cfg = (
-            aiohttp.ClientTimeout(sock_connect=self.timeout, sock_read=self.timeout)
-            if self.timeout is not None
+            aiohttp.ClientTimeout(sock_connect=limit, sock_read=limit)
+            if limit is not None
             else None
         )
         data = _payload(request.body)

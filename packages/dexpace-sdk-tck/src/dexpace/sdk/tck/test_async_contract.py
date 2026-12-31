@@ -341,3 +341,25 @@ async def test_unsupported_proxy_feature_is_discoverable(
     )
     unsupported = async_harness.unsupported_proxy_features(client)
     assert "scheme:socks5" in unsupported
+
+
+@pytest.mark.req("TRANSPORT-6")
+async def test_request_timeout_reaches_native_layer(async_harness: AsyncTransportHarness) -> None:
+    async_harness.expect_response(200)
+    response = await async_harness.new_async_client().execute(_get(timeout=0.5))
+    await response.close()
+    sent = async_harness.sent_requests()[0]
+    assert sent.timeout == 0.5
+
+
+@pytest.mark.req("SEAM-12", "TRANSPORT-29", "TRANSPORT-5")
+async def test_per_call_timeout_isolation(async_harness: AsyncTransportHarness) -> None:
+    async_harness.expect_response(200)
+    async_harness.expect_response(200)
+    client = async_harness.new_async_client()
+
+    async def run(timeout: float) -> None:
+        response = await client.execute(_get(timeout=timeout))
+        await response.close()
+
+    await asyncio.gather(run(0.5), run(5.0))
