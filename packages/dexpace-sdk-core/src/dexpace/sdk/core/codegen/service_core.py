@@ -35,7 +35,7 @@ from ..serde import JSON_SERDE, DecodeSuccess
 from ._pure.options import plan_options
 from ._pure.requests import plan_request
 from ._pure.results import plan_result
-from .auth import AuthRegistry, resolve_auth
+from .auth import AuthDescriptor, AuthRegistry, resolve_auth
 from .status_error_map import StatusErrorMap
 
 if TYPE_CHECKING:
@@ -49,7 +49,6 @@ if TYPE_CHECKING:
     from ..pagination import PaginationStrategy, Paginator
     from ..pipeline.pipeline import Pipeline
     from ..serde import ResponseHandler, Serde, TypeRef
-    from .auth import AuthDescriptor
     from .operation import Operation, OperationInput
 
 __all__ = ["ServiceCore"]
@@ -67,7 +66,9 @@ class ServiceCore:
       `default_pipeline` around ``client`` and *owns* it — closing the executor
       closes ``client``.
     - ``ServiceCore(base_url=..., pipeline=my_pipeline)`` borrows ``my_pipeline``
-      and never closes it (bake in auth or a custom stack this way).
+      and never closes it (bake in auth or a custom stack this way; a borrowed
+      pipeline does not auto-dispatch ``auth=``/``auth_registry=`` unless built
+      via ``merge_config`` or carrying a ``Stage.AUTH`` dispatcher).
     """
 
     __slots__ = (
@@ -145,7 +146,9 @@ class ServiceCore:
             self._owned_transport: HttpClient | None = None
         else:
             assert transport is not None  # narrowed by the exclusivity guard above
-            self._pipeline = default_pipeline(transport).build()
+            from ._auth_dispatch import _AuthDispatchPolicy
+
+            self._pipeline = default_pipeline(transport, auth=_AuthDispatchPolicy()).build()
             self._owned_transport = transport
 
     # -- execute --------------------------------------------------------------
@@ -319,6 +322,10 @@ class ServiceCore:
         """
         if isinstance(per_call, Policy):
             return per_call
+        if per_call is not None and not isinstance(per_call, AuthDescriptor):
+            raise TypeError(
+                f"auth must be an AuthDescriptor or Policy, got {type(per_call).__name__}"
+            )
         resolution = resolve_auth(
             per_call=per_call,
             operation=op_auth,

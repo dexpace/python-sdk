@@ -73,8 +73,10 @@ def merge_config(
             given.
         set_date: Forwarded to `default_pipeline`. Ignored when ``pipeline``
             is given.
-        auth: Forwarded to `default_pipeline`. Ignored when ``pipeline`` is
-            given.
+        auth: Optional default auth policy installed as the fallback inside
+            ``Stage.AUTH``'s dispatch policy when building around
+            ``transport``; operation- and call-level auth overrides still take
+            precedence. Ignored when ``pipeline`` is given.
         logging: Forwarded to `default_pipeline`. Ignored when ``pipeline``
             is given.
         tracing: Forwarded to `default_pipeline`. Ignored when ``pipeline``
@@ -141,6 +143,8 @@ def _build_pipeline(
         client_identity = ClientIdentityPolicy(
             user_agent=f"{merged.user_agent_token} {default_user_agent()}"
         )
+    from ._auth_dispatch import _AuthDispatchPolicy
+
     builder = default_pipeline(
         transport,
         redirect=redirect,
@@ -148,7 +152,7 @@ def _build_pipeline(
         retry=retry,
         set_date=set_date,
         client_identity=client_identity,
-        auth=auth,
+        auth=_AuthDispatchPolicy(default=auth),
         logging=logging,
         tracing=tracing,
     )

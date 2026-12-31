@@ -33,7 +33,7 @@ from ._pure.options import plan_options
 from ._pure.requests import plan_request
 from ._pure.results import plan_result
 from .async_response_handler import AsyncDecodeSuccess
-from .auth import AuthRegistry, resolve_auth
+from .auth import AuthDescriptor, AuthRegistry, resolve_auth
 from .status_error_map import StatusErrorMap
 
 if TYPE_CHECKING:
@@ -48,7 +48,6 @@ if TYPE_CHECKING:
     from ..pipeline.async_pipeline import AsyncPipeline
     from ..serde import Serde, TypeRef
     from .async_response_handler import AsyncResponseHandler
-    from .auth import AuthDescriptor
     from .operation import Operation, OperationInput
 
 __all__ = ["AsyncServiceCore"]
@@ -66,7 +65,9 @@ class AsyncServiceCore:
       `default_async_pipeline` around ``client`` and *owns* it — closing the
       executor closes ``client``.
     - ``AsyncServiceCore(base_url=..., pipeline=my_pipeline)`` borrows
-      ``my_pipeline`` and never closes it.
+      ``my_pipeline`` and never closes it (a borrowed pipeline does not
+      auto-dispatch ``auth=``/``auth_registry=`` unless built via
+      ``merge_async_config`` or carrying a ``Stage.AUTH`` dispatcher).
     """
 
     __slots__ = (
@@ -146,7 +147,11 @@ class AsyncServiceCore:
             self._owned_transport: AsyncHttpClient | None = None
         else:
             assert transport is not None  # narrowed by the exclusivity guard above
-            self._pipeline = default_async_pipeline(transport).build()
+            from ._auth_dispatch import _AsyncAuthDispatchPolicy
+
+            self._pipeline = default_async_pipeline(
+                transport, auth=_AsyncAuthDispatchPolicy()
+            ).build()
             self._owned_transport = transport
 
     # -- execute --------------------------------------------------------------
@@ -321,6 +326,10 @@ class AsyncServiceCore:
         """
         if isinstance(per_call, AsyncPolicy):
             return per_call
+        if per_call is not None and not isinstance(per_call, AuthDescriptor):
+            raise TypeError(
+                f"auth must be an AuthDescriptor or AsyncPolicy, got {type(per_call).__name__}"
+            )
         resolution = resolve_auth(
             per_call=per_call,
             operation=op_auth,
