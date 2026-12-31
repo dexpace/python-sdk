@@ -76,6 +76,7 @@ from dexpace.sdk.core.errors import (
 )
 from dexpace.sdk.core.http.common.headers import Headers
 from dexpace.sdk.core.http.common.protocol import Protocol
+from dexpace.sdk.core.http.request.method import Method
 from dexpace.sdk.core.http.request.request import Request
 from dexpace.sdk.core.http.response.response import Response
 from dexpace.sdk.core.http.response.response_body import ResponseBody
@@ -301,8 +302,10 @@ def _build_response(request: Request, opened: object) -> Response:
     raw_headers = getattr(opened, "headers", None)
     headers = _convert_headers(raw_headers)
     content_length = _body_content_length(headers)
+    expected_length = _expected_body_length(request, status_code, headers)
+    stream = _ReadMappingStream(opened, expected_length=expected_length)  # type: ignore[arg-type]
     body = ResponseBody.from_stream(
-        _ReadMappingStream(opened),  # type: ignore[arg-type]  # adapter satisfies BinaryIO
+        stream,  # type: ignore[arg-type]  # adapter satisfies BinaryIO
         content_length=content_length,
     )
     reason = getattr(opened, "reason", None)
@@ -391,38 +394,101 @@ def _convert_headers(raw: object) -> Headers:
     return headers
 
 
+def _is_chunked(headers: Headers) -> bool:
+    """Return whether the response declares chunked transfer-coding.
+
+    Args:
+        headers: The converted response headers.
+
+    Returns:
+        ``True`` if any ``Transfer-Encoding`` value names ``chunked``.
+    """
+    return any(
+        coding.split(";")[0].strip().lower() == "chunked"
+        for value in headers.values("Transfer-Encoding")
+        for coding in value.split(",")
+    )
+
+
+def _expected_body_length(request: Request, status_code: int, headers: Headers) -> int | None:
+    """Return the exact wire byte count expected for the response body, or ``None``.
+
+    Returns ``None`` for body-less responses (``HEAD`` requests, ``1xx``,
+    ``204``, ``304``), chunked responses (``Transfer-Encoding: chunked``
+    supersedes ``Content-Length`` per RFC 9112 §6.3 and is enforced by
+    ``http.client`` itself), and responses without a valid non-negative
+    ``Content-Length``.
+
+    Args:
+        request: The originating request.
+        status_code: The numeric response status code.
+        headers: The converted response headers.
+
+    Returns:
+        The expected wire byte count, or ``None`` when no length check applies.
+    """
+    if request.method is Method.HEAD or 100 <= status_code < 200 or status_code in (204, 304):
+        return None
+    if _is_chunked(headers):
+        return None
+    raw = headers.get("Content-Length")
+    if raw is None:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
 class _ReadMappingStream:
     """``BinaryIO``-shaped adapter that maps read failures to SDK errors.
 
     ``ResponseBody.from_stream`` calls ``read(size)`` and ``close()`` on its
     argument. The raw ``http.client.HTTPResponse`` raises bare
     ``TimeoutError`` on a stalled read and ``http.client.IncompleteRead`` on
-    a truncated body — neither is an ``SdkError``. This adapter forwards
-    ``read``/``close`` to the underlying response while translating
-    read-phase failures: the request is already on the wire, so a stall is a
-    ``ServiceResponseTimeoutError`` and truncation/other transport failures
-    are ``ServiceResponseError``.
+    unbounded or chunked truncation — neither is an ``SdkError``. In addition,
+    ``HTTPResponse.read(amt)`` silently returns ``b""`` on premature EOF when
+    the peer closes the connection before sending all ``Content-Length`` bytes.
+    This adapter forwards ``read``/``close`` to the underlying response while
+    translating read-phase failures and verifying bytes read against
+    ``expected_length`` on EOF: a stall becomes ``ServiceResponseTimeoutError``
+    and truncation or other transport failures become ``ServiceResponseError``.
     """
 
-    __slots__ = ("_closed", "_response")
+    __slots__ = ("_bytes_read", "_closed", "_expected_length", "_response")
 
-    def __init__(self, response: HTTPResponse) -> None:
+    def __init__(
+        self,
+        response: HTTPResponse,
+        *,
+        expected_length: int | None = None,
+    ) -> None:
         self._response = response
+        self._expected_length = expected_length
+        self._bytes_read = 0
         self._closed = False
 
     def read(self, size: int = -1) -> bytes:
-        if self._closed:
+        if self._closed or size == 0:
             return b""
         try:
-            if size < 0:
-                return self._response.read()
-            return self._response.read(size)
+            chunk = self._response.read() if size < 0 else self._response.read(size)
         except TimeoutError as err:
             raise ServiceResponseTimeoutError("Response body read timed out", error=err) from err
         except http.client.IncompleteRead as err:
             raise ServiceResponseError(f"Response body truncated: {err}", error=err) from err
         except OSError as err:
             raise ServiceResponseError(f"Response body read failed: {err}", error=err) from err
+        self._bytes_read += len(chunk)
+        if (chunk == b"" or size < 0) and (
+            self._expected_length is not None and self._bytes_read < self._expected_length
+        ):
+            raise ServiceResponseError(
+                f"Response body truncated: expected {self._expected_length} bytes, "
+                f"received {self._bytes_read}"
+            )
+        return chunk
 
     def close(self) -> None:
         if self._closed:

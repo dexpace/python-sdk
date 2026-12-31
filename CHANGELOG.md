@@ -141,6 +141,11 @@ Changed).
   `asyncio_http_client`). Both now raise a `ServiceResponseError` worded
   `Invalid status code: …` for a status outside 100–599, matching the other
   adapters.
+- **Truncated `Content-Length` response bodies** (`http.stdlib.urllib_http_client`).
+  `UrllibHttpClient` now tracks bytes read against a declared `Content-Length`
+  (when the response is not body-less or chunked) and raises
+  `ServiceResponseError` on premature EOF instead of silently returning a
+  short body when `http.client.HTTPResponse.read(amt)` ends early.
 
 ### Verified
 
