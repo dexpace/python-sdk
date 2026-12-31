@@ -15,6 +15,7 @@ the shielded-cleanup convention (P9):
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -236,3 +237,23 @@ async def test_shielded_cleanup_cancellation_takes_precedence_over_failure() -> 
     gate.set()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+async def test_shielded_cleanup_under_anyio_scope_does_not_spin() -> None:
+    anyio = pytest.importorskip("anyio")
+    released = False
+
+    async def cleanup() -> None:
+        nonlocal released
+        await asyncio.sleep(0.3)
+        released = True
+
+    cpu = time.process_time()
+    with anyio.move_on_after(0.01) as scope:
+        await _shielded_cleanup(cleanup())
+
+    assert released
+    # anyio re-delivers on every loop pass; waiting through that burns CPU.
+    assert time.process_time() - cpu < 0.15
+    # anyio absorbed its own cancellation instead of letting it escape.
+    assert scope.cancelled_caught
