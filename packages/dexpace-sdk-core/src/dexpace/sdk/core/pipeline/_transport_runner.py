@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ._pure.credentials import _CROSS_ORIGIN_STRIP_KEY, _strip_cross_origin_credentials
 from .policy import Policy
 
 if TYPE_CHECKING:
@@ -35,6 +36,8 @@ class _TransportRunner(Policy):
         self._client = client
 
     def send(self, request: Request, ctx: PipelineContext) -> Response:
+        if ctx.data.get(_CROSS_ORIGIN_STRIP_KEY):
+            request = _strip_cross_origin_credentials(request)
         response = self._client.execute(request)
         ctx.call.to_exchange_context(response)
         return response
