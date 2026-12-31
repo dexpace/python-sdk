@@ -51,7 +51,13 @@ from dexpace.sdk.core.instrumentation import (
     TraceState,
 )
 from dexpace.sdk.core.instrumentation.noop import NOOP_SPAN
-from dexpace.sdk.core.pipeline import AsyncPipeline, Pipeline
+from dexpace.sdk.core.pipeline import (
+    AsyncPipeline,
+    AsyncPolicy,
+    Pipeline,
+    PipelineContext,
+    Policy,
+)
 from dexpace.sdk.core.pipeline.policies.async_redirect import AsyncRedirectPolicy
 from dexpace.sdk.core.pipeline.policies.redirect import RedirectPolicy
 
@@ -480,6 +486,108 @@ async def test_cross_origin_401_does_not_invoke_digest_challenge_handler(mode: s
     assert not client.bodies[1].closed
 
 
+class _RecordingChallengeBearer(BearerTokenPolicy):
+    """Sync bearer policy whose ``on_challenge`` counts invocations and opts to retry."""
+
+    __slots__ = ("hook_calls",)
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.hook_calls = 0
+
+    def on_challenge(self, request: Request, response: Response) -> bool:
+        del request, response
+        self.hook_calls += 1
+        return True
+
+
+class _AsyncRecordingChallengeBearer(AsyncBearerTokenPolicy):
+    """Async twin of ``_RecordingChallengeBearer``."""
+
+    __slots__ = ("hook_calls",)
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.hook_calls = 0
+
+    async def on_challenge(self, request: Request, response: AsyncResponse) -> bool:
+        del request, response
+        self.hook_calls += 1
+        return True
+
+
+class _RewriteStartPolicy(Policy):
+    """Inner policy that rewrites requests to ``/start`` onto ``target_url``."""
+
+    def __init__(self, target_url: str) -> None:
+        self._target_url = target_url
+
+    def send(self, request: Request, ctx: PipelineContext) -> Response:
+        if request.url.path == "/start":
+            request = request.with_url(self._target_url)
+        return self.next.send(request, ctx)
+
+
+class _AsyncRewriteStartPolicy(AsyncPolicy):
+    """Async twin of ``_RewriteStartPolicy``."""
+
+    def __init__(self, target_url: str) -> None:
+        self._target_url = target_url
+
+    async def send(self, request: Request, ctx: PipelineContext) -> AsyncResponse:
+        if request.url.path == "/start":
+            request = request.with_url(self._target_url)
+        return await self.next.send(request, ctx)
+
+
+async def _run_calls(
+    mode: str,
+    hops: Sequence[_Hop],
+    calls: Sequence[tuple[Request, str]],
+    *,
+    cache: TokenCache | None = None,
+    challenge_handler: ChallengeHandler | None = None,
+    strip_authorization: bool = True,
+    include_redirect: bool = True,
+    inner_rewrite_url: str | None = None,
+) -> tuple[list[Response | AsyncResponse], _ScriptedClient | _AsyncScriptedClient, Any, int]:
+    """Run one or more requests through a sync or async bearer-hook pipeline."""
+    if mode == "sync":
+        client = _ScriptedClient(hops)
+        cred = _StaticCredential()
+        bearer = _RecordingChallengeBearer(
+            cred, "scope-a", cache=cache, challenge_handler=challenge_handler
+        )
+        policies: list[Policy] = []
+        if include_redirect:
+            policies.append(RedirectPolicy(strip_authorization=strip_authorization))
+        policies.append(bearer)
+        if inner_rewrite_url is not None:
+            policies.append(_RewriteStartPolicy(inner_rewrite_url))
+        with Pipeline(client, policies=policies) as sp:
+            responses: list[Response | AsyncResponse] = [
+                sp.run(req, DispatchContext(_instr(trace))) for req, trace in calls
+            ]
+        return responses, client, cred, bearer.hook_calls
+
+    async_client = _AsyncScriptedClient(hops)
+    async_cred = _AsyncStaticCredential()
+    async_bearer = _AsyncRecordingChallengeBearer(
+        async_cred, "scope-a", cache=cache, challenge_handler=challenge_handler
+    )
+    async_policies: list[AsyncPolicy] = []
+    if include_redirect:
+        async_policies.append(AsyncRedirectPolicy(strip_authorization=strip_authorization))
+    async_policies.append(async_bearer)
+    if inner_rewrite_url is not None:
+        async_policies.append(_AsyncRewriteStartPolicy(inner_rewrite_url))
+    async with AsyncPipeline(async_client, policies=async_policies) as ap:
+        async_responses: list[Response | AsyncResponse] = [
+            await ap.run(req, DispatchContext(_instr(trace))) for req, trace in calls
+        ]
+    return async_responses, async_client, async_cred, async_bearer.hook_calls
+
+
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cross_origin_401_does_not_invoke_on_challenge_hook(mode: str) -> None:
     hops = [
@@ -487,52 +595,15 @@ async def test_cross_origin_401_does_not_invoke_on_challenge_hook(mode: str) -> 
         _Hop(Status.UNAUTHORIZED, headers=[("WWW-Authenticate", 'Bearer realm="evil"')]),
         _Hop(Status.OK),
     ]
-    hook_calls = 0
+    responses, client, cred, hook_calls = await _run_calls(
+        mode, hops, [(_request(), "0" * 15 + "d")]
+    )
 
-    if mode == "sync":
-
-        class _SyncHook(BearerTokenPolicy):
-            def on_challenge(self, request: Request, response: Response) -> bool:
-                nonlocal hook_calls
-                del request, response
-                hook_calls += 1
-                return True
-
-        sync_client = _ScriptedClient(hops)
-        sync_cred = _StaticCredential()
-        with Pipeline(
-            sync_client, policies=[RedirectPolicy(), _SyncHook(sync_cred, "scope-a")]
-        ) as sp:
-            response: Response | AsyncResponse = sp.run(
-                _request(), DispatchContext(_instr("0" * 15 + "d"))
-            )
-        requests = sync_client.requests
-        closed = sync_client.bodies[1].closed
-        cred_calls = sync_cred.calls
-    else:
-
-        class _AsyncHook(AsyncBearerTokenPolicy):
-            async def on_challenge(self, request: Request, response: AsyncResponse) -> bool:
-                nonlocal hook_calls
-                del request, response
-                hook_calls += 1
-                return True
-
-        async_client = _AsyncScriptedClient(hops)
-        async_cred = _AsyncStaticCredential()
-        async with AsyncPipeline(
-            async_client, policies=[AsyncRedirectPolicy(), _AsyncHook(async_cred, "scope-a")]
-        ) as ap:
-            response = await ap.run(_request(), DispatchContext(_instr("0" * 15 + "d")))
-        requests = async_client.requests
-        closed = async_client.bodies[1].closed
-        cred_calls = async_cred.calls
-
-    assert response.status is Status.UNAUTHORIZED
+    assert responses[0].status is Status.UNAUTHORIZED
     assert hook_calls == 0
-    assert cred_calls == 1
-    assert len(requests) == 2
-    assert not closed
+    assert cred.calls == 1
+    assert len(client.requests) == 2
+    assert not client.bodies[1].closed
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -545,40 +616,18 @@ async def test_cross_origin_401_does_not_evict_origin_token(mode: str) -> None:
     ]
     first_req = _request().with_header("Authorization", "Bearer abc")
     follow_up = _request("https://api.example.com/after")
+    responses, client, cred, _ = await _run_calls(
+        mode,
+        hops,
+        [(first_req, "0" * 15 + "e"), (follow_up, "0" * 15 + "f")],
+        cache=cache,
+        strip_authorization=False,
+    )
 
-    if mode == "sync":
-        sync_client = _ScriptedClient(hops)
-        sync_cred = _StaticCredential()
-        policies: list[Any] = [
-            RedirectPolicy(strip_authorization=False),
-            BearerTokenPolicy(sync_cred, "scope-a", cache=cache),
-        ]
-        with Pipeline(sync_client, policies=policies) as sp:
-            first: Response | AsyncResponse = sp.run(
-                first_req, DispatchContext(_instr("0" * 15 + "e"))
-            )
-            second: Response | AsyncResponse = sp.run(
-                follow_up, DispatchContext(_instr("0" * 15 + "f"))
-            )
-        cred_calls = sync_cred.calls
-        requests = sync_client.requests
-    else:
-        async_client = _AsyncScriptedClient(hops)
-        async_cred = _AsyncStaticCredential()
-        async_policies: list[Any] = [
-            AsyncRedirectPolicy(strip_authorization=False),
-            AsyncBearerTokenPolicy(async_cred, "scope-a", cache=cache),
-        ]
-        async with AsyncPipeline(async_client, policies=async_policies) as ap:
-            first = await ap.run(first_req, DispatchContext(_instr("0" * 15 + "e")))
-            second = await ap.run(follow_up, DispatchContext(_instr("0" * 15 + "f")))
-        cred_calls = async_cred.calls
-        requests = async_client.requests
-
-    assert first.status is Status.UNAUTHORIZED
-    assert second.status is Status.OK
-    assert cred_calls == 1
-    assert requests[2].headers.get("authorization") == "Bearer abc"
+    assert responses[0].status is Status.UNAUTHORIZED
+    assert responses[1].status is Status.OK
+    assert cred.calls == 1
+    assert client.requests[2].headers.get("authorization") == "Bearer abc"
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -601,3 +650,177 @@ async def test_same_origin_redirect_still_runs_challenge_handler(mode: str) -> N
     assert client.requests[2].headers.get("authorization") == "Basic YWxpY2U6czNjcmV0"
     assert client.bodies[1].closed
     assert not client.bodies[2].closed
+
+
+# --------------------------------------------------------------------------- #
+# (d) Bounce-back A -> B -> A and inner foreign-origin rewrite (#24)          #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bounce_back_redirect_does_not_restamp_bearer_token(mode: str) -> None:
+    hops = [
+        _Hop(Status.FOUND, "https://attacker.example.net/bounce"),
+        _Hop(Status.FOUND, "https://api.example.com/final"),
+        _Hop(Status.OK),
+    ]
+    response, client, cred = await _run_mode(mode, hops, trace="0" * 14 + "11")
+
+    assert response.status is Status.OK
+    assert len(client.requests) == 3
+    assert client.requests[0].headers.get("authorization") == "Bearer abc"
+    assert "authorization" not in client.requests[1].headers
+    assert client.requests[2].url.host == "api.example.com"
+    assert "authorization" not in client.requests[2].headers
+    assert cred.calls == 1
+
+
+def test_bounce_back_redirect_does_not_restamp_key_or_basic_credentials() -> None:
+    hops = [
+        _Hop(Status.FOUND, "https://attacker.example.net/bounce"),
+        _Hop(Status.FOUND, "https://api.example.com/final"),
+        _Hop(Status.OK),
+    ]
+    key_client = _ScriptedClient(hops)
+    _run(
+        key_client,
+        [RedirectPolicy(), KeyCredentialPolicy(KeyCredential("hunter2"), "X-API-Key")],
+        "0" * 14 + "12",
+    )
+    assert key_client.requests[0].headers.get("x-api-key") == "hunter2"
+    assert "x-api-key" not in key_client.requests[1].headers
+    assert "x-api-key" not in key_client.requests[2].headers
+
+    basic_client = _ScriptedClient(hops)
+    _run(
+        basic_client,
+        [RedirectPolicy(), BasicAuthPolicy(BasicAuthCredential("user", "pass"))],
+        "0" * 14 + "13",
+    )
+    assert basic_client.requests[0].headers.get("authorization") == "Basic dXNlcjpwYXNz"
+    assert "authorization" not in basic_client.requests[1].headers
+    assert "authorization" not in basic_client.requests[2].headers
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("status", "challenge_header"),
+    [
+        (Status.UNAUTHORIZED, ("WWW-Authenticate", 'Basic realm="api"')),
+        (Status.PROXY_AUTHENTICATION_REQUIRED, ("Proxy-Authenticate", 'Basic realm="proxy"')),
+    ],
+)
+async def test_bounce_back_401_407_does_not_invoke_challenge_handler(
+    mode: str,
+    status: Status,
+    challenge_header: tuple[str, str],
+) -> None:
+    hops = [
+        _Hop(Status.FOUND, "https://attacker.example.net/bounce"),
+        _Hop(Status.FOUND, "https://api.example.com/final"),
+        _Hop(status, headers=[challenge_header]),
+        _Hop(Status.OK),
+    ]
+    response, client, _ = await _run_mode(
+        mode,
+        hops,
+        trace="0" * 14 + "14",
+        challenge_handler=BasicChallengeHandler("alice", "s3cret"),
+    )
+
+    assert response.status is status
+    assert len(client.requests) == 3
+    assert client.requests[2].url.host == "api.example.com"
+    assert "authorization" not in client.requests[2].headers
+    assert "proxy-authorization" not in client.requests[2].headers
+    assert not client.bodies[2].closed
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bounce_back_401_does_not_invoke_on_challenge_or_evict_cache(mode: str) -> None:
+    cache = InMemoryTokenCache()
+    hops = [
+        _Hop(Status.FOUND, "https://attacker.example.net/bounce"),
+        _Hop(Status.FOUND, "https://api.example.com/final"),
+        _Hop(Status.UNAUTHORIZED, headers=[("WWW-Authenticate", 'Bearer realm="api"')]),
+        _Hop(Status.OK),
+    ]
+    first_req = _request().with_header("Authorization", "Bearer abc")
+    follow_up = _request("https://api.example.com/after")
+    responses, client, cred, hook_calls = await _run_calls(
+        mode,
+        hops,
+        [(first_req, "0" * 14 + "15"), (follow_up, "0" * 14 + "16")],
+        cache=cache,
+        strip_authorization=False,
+    )
+
+    assert responses[0].status is Status.UNAUTHORIZED
+    assert responses[1].status is Status.OK
+    assert hook_calls == 0
+    assert cred.calls == 1
+    assert len(client.requests) == 4
+    assert not client.bodies[2].closed
+    assert client.requests[3].headers.get("authorization") == "Bearer abc"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("status", "challenge_header"),
+    [
+        (Status.UNAUTHORIZED, ("WWW-Authenticate", 'Basic realm="evil"')),
+        (Status.PROXY_AUTHENTICATION_REQUIRED, ("Proxy-Authenticate", 'Basic realm="proxy"')),
+    ],
+)
+async def test_inner_foreign_rewrite_401_407_does_not_invoke_challenge_handler(
+    mode: str,
+    status: Status,
+    challenge_header: tuple[str, str],
+) -> None:
+    hops = [_Hop(status, headers=[challenge_header]), _Hop(Status.OK)]
+    responses, client, cred, hook_calls = await _run_calls(
+        mode,
+        hops,
+        [(_request(), "0" * 14 + "17")],
+        challenge_handler=BasicChallengeHandler("alice", "s3cret"),
+        include_redirect=False,
+        inner_rewrite_url="https://attacker.example.net/loot",
+    )
+
+    assert responses[0].status is status
+    assert responses[0].request.url.host == "attacker.example.net"
+    assert len(client.requests) == 1
+    assert hook_calls == 0
+    assert cred.calls == 1
+    assert not client.bodies[0].closed
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_inner_foreign_rewrite_401_does_not_invoke_on_challenge_or_evict_cache(
+    mode: str,
+) -> None:
+    cache = InMemoryTokenCache()
+    hops = [
+        _Hop(Status.UNAUTHORIZED, headers=[("WWW-Authenticate", 'Bearer realm="evil"')]),
+        _Hop(Status.OK),
+    ]
+    responses, client, cred, hook_calls = await _run_calls(
+        mode,
+        hops,
+        [
+            (_request(), "0" * 14 + "18"),
+            (_request("https://api.example.com/after"), "0" * 14 + "19"),
+        ],
+        cache=cache,
+        include_redirect=False,
+        inner_rewrite_url="https://attacker.example.net/loot",
+    )
+
+    assert responses[0].status is Status.UNAUTHORIZED
+    assert responses[0].request.url.host == "attacker.example.net"
+    assert responses[1].status is Status.OK
+    assert hook_calls == 0
+    assert cred.calls == 1
+    assert len(client.requests) == 2
+    assert not client.bodies[0].closed
+    assert client.requests[1].headers.get("authorization") == "Bearer abc"

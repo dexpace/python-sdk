@@ -189,7 +189,9 @@ class BearerTokenPolicy(Policy):
         status = int(response.status)
         if status not in (401, 407):
             return response
-        if _crosses_recorded_origin(request, ctx):
+        if _crosses_recorded_origin(request, ctx) or _crosses_recorded_origin(
+            response.request, ctx
+        ):
             return response
         # On 401 the origin rejected the bearer token: drop it from the cache
         # so a later refresh re-fetches. Evict only when the cached token still
@@ -424,7 +426,9 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
         status = int(response.status)
         if status not in (401, 407):
             return response
-        if _crosses_recorded_origin(request, ctx):
+        if _crosses_recorded_origin(request, ctx) or _crosses_recorded_origin(
+            response.request, ctx
+        ):
             return response
         # On 401 the origin rejected the bearer token: drop it from the cache
         # so a later refresh re-fetches. Evict only when the cached token still
@@ -583,6 +587,7 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
 
 
 _AUTH_ORIGIN_KEY: str = "_auth_origin"
+_AUTH_ORIGIN_CROSSED_KEY: str = "_auth_origin_crossed"
 
 
 def _crosses_recorded_origin(request: Request, ctx: PipelineContext) -> bool:
@@ -590,21 +595,32 @@ def _crosses_recorded_origin(request: Request, ctx: PipelineContext) -> bool:
 
     On the first pass through an auth policy the request's origin is stored in
     ``ctx.data`` (which is per-operation), so a later redirect reissue can be
-    compared against it. When the current origin differs, the credential must
-    not be stamped — this is what stops a redirect to a foreign host from
-    receiving the caller's credentials.
+    compared against it. Once any hop observes a different origin, the latch
+    ``_AUTH_ORIGIN_CROSSED_KEY`` is set in ``ctx.data`` and remains ``True``
+    for all subsequent hops in the same call — even if a later redirect
+    bounces back to the seed origin (``A -> B -> A``). When this returns
+    ``True``, the credential must not be stamped and challenge handling is
+    skipped — this stops a redirect through a foreign host from receiving or
+    manipulating the caller's credentials.
 
     Args:
-        request: The request the auth policy is about to forward.
+        request: The request the auth policy is about to forward (or the
+            request attached to a response).
         ctx: The per-operation pipeline context.
 
     Returns:
-        ``True`` when the request's origin differs from the one recorded on
-        the first pass; ``False`` on the first pass or a same-origin reissue.
+        ``True`` once the operation has crossed away from the origin recorded
+        on the first pass; ``False`` on the first pass or while every hop
+        remains same-origin.
     """
+    if ctx.data.get(_AUTH_ORIGIN_CROSSED_KEY, False):
+        return True
     current = _origin(request.url)
     recorded: tuple[str, str, int | None] = ctx.data.setdefault(_AUTH_ORIGIN_KEY, current)
-    return recorded != current
+    if recorded != current:
+        ctx.data[_AUTH_ORIGIN_CROSSED_KEY] = True
+        return True
+    return False
 
 
 def _is_https(url: Url) -> bool:
