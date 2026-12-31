@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 
 from ...http.common.url import _origin
 from ...http.request.method import Method
+from .._pure.credentials import _CROSS_ORIGIN_STRIP_KEY
 from ..async_policy import AsyncPolicy
 from ..stage import Stage
 from .redirect import RedirectPolicy, RedirectPredicate, resolve_http_tracer
@@ -96,6 +97,8 @@ class AsyncRedirectPolicy(AsyncPolicy):
             visited[next_key] = None
             tracer.request_url_resolved(next_key)
             await response.close()
+            if cfg.strip_authorization:
+                ctx.data[_CROSS_ORIGIN_STRIP_KEY] = seed_origin != _origin(next_request.url)
             current_request = next_request
             hops += 1
 

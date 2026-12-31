@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ._pure.credentials import _CROSS_ORIGIN_STRIP_KEY, _strip_cross_origin_credentials
 from .async_policy import AsyncPolicy
 
 if TYPE_CHECKING:
@@ -33,6 +34,8 @@ class _AsyncTransportRunner(AsyncPolicy):
         self._client = client
 
     async def send(self, request: Request, ctx: PipelineContext) -> AsyncResponse:
+        if ctx.data.get(_CROSS_ORIGIN_STRIP_KEY):
+            request = _strip_cross_origin_credentials(request)
         response = await self._client.execute(request)
         ctx.call.to_exchange_context(response)
         return response

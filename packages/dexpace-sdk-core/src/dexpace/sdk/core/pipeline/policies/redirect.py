@@ -13,12 +13,14 @@ Credential hygiene follows the same rules as browsers / OkHttp / the JDK:
   same-origin hop and the 303 GET rebuild. Re-stamping a credential for a
   known origin is the auth layer's job (a downstream auth policy re-applies it
   for same-origin reissues), not the redirect layer's.
-- On a **cross-origin** hop the origin-scoped ``Cookie`` and
-  ``Proxy-Authorization`` headers are additionally stripped. Cross-origin is
-  judged against the **seed** (original) request origin — the RFC 6454
-  ``(scheme, host, effective_port)`` tuple — not the immediately preceding
-  hop, so a same-origin sub-redirect that lands back on a foreign host cannot
-  re-expose the caller's credentials.
+- On a **cross-origin** hop the origin-scoped ``Cookie``,
+  ``Proxy-Authorization``, ``X-Api-Key``, ``Api-Key``, and ``X-Auth-Token``
+  headers are additionally stripped (both on reissue and again right before
+  transport, so custom policies inside the redirect stage cannot leak them to
+  a foreign host). Cross-origin is judged against the **seed** (original)
+  request origin — the RFC 6454 ``(scheme, host, effective_port)`` tuple — not
+  the immediately preceding hop, so a same-origin sub-redirect that lands back
+  on a foreign host cannot re-expose the caller's credentials.
 - ``userinfo`` in the ``Location`` URL is always discarded.
 - An HTTPS→HTTP scheme downgrade is rejected by default (the hop is not
   followed); ``allow_scheme_downgrade=True`` permits it but logs a warning.
@@ -50,6 +52,10 @@ from urllib.parse import urljoin
 
 from ...http.common.url import Url, _origin
 from ...http.request.method import Method
+from .._pure.credentials import (
+    _CROSS_ORIGIN_CREDENTIAL_HEADERS,
+    _CROSS_ORIGIN_STRIP_KEY,
+)
 from ..policy import Policy
 from ..stage import Stage
 
@@ -67,11 +73,6 @@ _LOGGER = logging.getLogger(__name__)
 _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _CONTENT_HEADER_PREFIX: str = "content-"
 _AUTHORIZATION_HEADER: str = "authorization"
-
-#: Origin-scoped credential headers stripped only when a reissue crosses
-#: origin relative to the seed request (in addition to ``Authorization``,
-#: which is stripped on every reissue). Lower-case canonical form.
-_CROSS_ORIGIN_CREDENTIAL_HEADERS: tuple[str, ...] = ("cookie", "proxy-authorization")
 
 
 #: ``ctx.data`` key holding the per-operation ``HttpTracer``. The first policy
@@ -257,6 +258,8 @@ class RedirectPolicy(Policy):
             # the caller. The terminal response is closed by the caller via
             # the ``with`` block.
             response.close()
+            if self.strip_authorization:
+                ctx.data[_CROSS_ORIGIN_STRIP_KEY] = seed_origin != _origin(next_request.url)
             current_request = next_request
             hops += 1
 

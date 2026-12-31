@@ -110,6 +110,12 @@ Changed).
 
 ### Fixed
 
+- **Cross-origin API-key header stripping** (`pipeline.policies.redirect`,
+  `pipeline._transport_runner`). Cross-origin redirects now strip `X-Api-Key`,
+  `Api-Key`, and `X-Auth-Token` in addition to `Authorization`, `Cookie`, and
+  `Proxy-Authorization`, both when constructing the redirected request and
+  again right before transport so custom policies inside the redirect stage
+  cannot forward those credentials to a foreign host.
 - **SSE parsing** (`http.sse.parser`) now strips a leading UTF-8 byte-order mark
   and cleans up the async stream deterministically on cancellation or exit.
 - **Digest auth** (`http.auth.digest`) honours the server-advertised charset
