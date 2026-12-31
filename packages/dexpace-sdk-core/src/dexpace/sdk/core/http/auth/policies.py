@@ -143,6 +143,14 @@ class BearerTokenPolicy(Policy):
     token raises rather than caching a bad token, and a throwing provider
     propagates without being cached so the next request retries it.
 
+    Because ``TokenCache`` is keyed only by ``(scopes, audience)``, calls that
+    pass per-call token options (``tenant_id``, ``claims``, or ``auth_flows``
+    in ``ctx.options``) bypass the shared cache and single-flight coordinator:
+    a token is acquired and validated directly from the credential without
+    reading from or writing to ``TokenCache``, and a 401 on such a call leaves
+    any cached default token untouched. Callers that want per-tenant caching
+    should give each tenant its own policy and ``TokenCache``.
+
     The ``on_challenge`` hook is a no-op by default; subclasses override it
     to handle CAE/claims challenges. Alternatively, callers can pass a
     ``challenge_handler`` to plug in a scheme-aware handler (e.g.
@@ -181,17 +189,19 @@ class BearerTokenPolicy(Policy):
         self._challenge_handler = challenge_handler
 
     def send(self, request: Request, ctx: PipelineContext) -> Response:
+        use_cache = _token_options(ctx.options) is None
         request = self._authorize(request, ctx)
         response = self.next.send(request, ctx)
         status = int(response.status)
         if status not in (401, 407):
             return response
         # On 401 the origin rejected the bearer token: drop it from the cache
-        # so a later refresh re-fetches. Evict only when the cached token still
-        # matches the one this request carried, so a stale 401 cannot discard a
-        # token a concurrent refresh already replaced. A 407 means the proxy
+        # so a later refresh re-fetches. Evict only when this request used the
+        # shared cache and the cached token still matches the one this request
+        # carried, so neither an option-scoped call nor a stale 401 can discard
+        # an unrelated or concurrently replaced token. A 407 means the proxy
         # rejected us, not the origin — leave the cached token alone.
-        if status == 401:
+        if status == 401 and use_cache:
             self._evict_rejected_token(request)
         handler_header = self._apply_challenge_handler(request, response, status)
         if handler_header is not None:
@@ -313,13 +323,15 @@ class BearerTokenPolicy(Policy):
         Note:
             By the time this hook runs, ``send`` has invalidated the cached
             token for ``(scopes, audience)`` — replacing it with an expired
-            sentinel (``token=""``, ``expires_on=0``) — but only when the
-            cached token still matched the one stamped on ``request``. A
-            subclass inspecting the ``TokenCache`` here therefore sees the
-            sentinel whenever the rejection was for the currently cached
-            token, and the newer token otherwise. When this hook returns
-            ``True`` the subsequent ``_authorize`` call forces a fresh
-            acquisition regardless.
+            sentinel (``token=""``, ``expires_on=0``) — when the call used the
+            shared cache and the cached token still matched the one stamped on
+            ``request``. Calls with per-call token options (``tenant_id``,
+            ``claims``, or ``auth_flows``) bypass the cache and leave the
+            cached default token untouched. A subclass inspecting the
+            ``TokenCache`` here therefore sees the sentinel whenever the
+            rejection was for the currently cached token, and the newer (or
+            default) token otherwise. When this hook returns ``True`` the
+            subsequent ``_authorize`` call acquires a fresh token regardless.
         """
         del request, response
         return False
@@ -345,7 +357,12 @@ class BearerTokenPolicy(Policy):
         def _provider() -> AccessTokenInfo:
             return self._credential.get_token_info(*self._scopes, options=options)
 
-        token = self._single_flight.get_token(_provider, force=force_refresh)
+        if options is not None:
+            # ``TokenCache`` is keyed only by ``(scopes, audience)``; bypass it
+            # when per-call options narrow the token so tenants/claims stay isolated.
+            token = self._single_flight._fetch_uncached(_provider)
+        else:
+            token = self._single_flight.get_token(_provider, force=force_refresh)
         return request.with_header("Authorization", f"{token.token_type} {token.token}")
 
 
@@ -362,6 +379,14 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
     waiter's cancellation cannot abort the fetch the others depend on. A
     provider that returns ``None`` or an already-expired token raises, and a
     throwing provider propagates without being cached.
+
+    Because ``TokenCache`` is keyed only by ``(scopes, audience)``, calls that
+    pass per-call token options (``tenant_id``, ``claims``, or ``auth_flows``
+    in ``ctx.options``) bypass the shared cache and single-flight coordinator:
+    a token is acquired and validated directly from the credential without
+    reading from or writing to ``TokenCache``, and a 401 on such a call leaves
+    any cached default token untouched. Callers that want per-tenant caching
+    should give each tenant its own policy and ``TokenCache``.
 
     Like the sync policy, an optional ``challenge_handler`` plugs in a
     scheme-aware handler (e.g. ``DigestChallengeHandler``); it is consulted
@@ -411,17 +436,19 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
         self._challenge_handler = challenge_handler
 
     async def send(self, request: Request, ctx: PipelineContext) -> AsyncResponse:
+        use_cache = _token_options(ctx.options) is None
         request = await self._authorize(request, ctx)
         response = await self.next.send(request, ctx)
         status = int(response.status)
         if status not in (401, 407):
             return response
         # On 401 the origin rejected the bearer token: drop it from the cache
-        # so a later refresh re-fetches. Evict only when the cached token still
-        # matches the one this request carried, so a stale 401 cannot discard a
-        # token a concurrent refresh already replaced. A 407 means the proxy
+        # so a later refresh re-fetches. Evict only when this request used the
+        # shared cache and the cached token still matches the one this request
+        # carried, so neither an option-scoped call nor a stale 401 can discard
+        # an unrelated or concurrently replaced token. A 407 means the proxy
         # rejected us, not the origin — leave the cached token alone.
-        if status == 401:
+        if status == 401 and use_cache:
             self._evict_rejected_token(request)
         handler_header = self._apply_challenge_handler(request, response, status)
         if handler_header is not None:
@@ -536,13 +563,15 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
         Note:
             By the time this hook runs, ``send`` has invalidated the cached
             token for ``(scopes, audience)`` — replacing it with an expired
-            sentinel (``token=""``, ``expires_on=0``) — but only when the
-            cached token still matched the one stamped on ``request``. A
-            subclass inspecting the ``TokenCache`` here therefore sees the
-            sentinel whenever the rejection was for the currently cached
-            token, and the newer token otherwise. When this hook returns
-            ``True`` the subsequent ``_authorize`` call forces a fresh
-            acquisition regardless.
+            sentinel (``token=""``, ``expires_on=0``) — when the call used the
+            shared cache and the cached token still matched the one stamped on
+            ``request``. Calls with per-call token options (``tenant_id``,
+            ``claims``, or ``auth_flows``) bypass the cache and leave the
+            cached default token untouched. A subclass inspecting the
+            ``TokenCache`` here therefore sees the sentinel whenever the
+            rejection was for the currently cached token, and the newer (or
+            default) token otherwise. When this hook returns ``True`` the
+            subsequent ``_authorize`` call acquires a fresh token regardless.
         """
         del request, response
         return False
@@ -568,7 +597,12 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
         async def _provider() -> AccessTokenInfo:
             return await self._credential.get_token_info(*self._scopes, options=options)
 
-        token = await self._single_flight.get_token(_provider, force=force_refresh)
+        if options is not None:
+            # ``TokenCache`` is keyed only by ``(scopes, audience)``; bypass it
+            # when per-call options narrow the token so tenants/claims stay isolated.
+            token = await self._single_flight._fetch_uncached(_provider)
+        else:
+            token = await self._single_flight.get_token(_provider, force=force_refresh)
         return request.with_header("Authorization", f"{token.token_type} {token.token}")
 
 
