@@ -17,6 +17,7 @@ import pytest
 from dexpace.sdk.core.client.http_client import HttpClient
 from dexpace.sdk.core.errors import (
     ClientAuthenticationError,
+    RequestCancelledError,
     SdkError,
     ServiceRequestError,
     ServiceResponseError,
@@ -761,6 +762,15 @@ class TestOpenCapabilityRetry:
         client = _ScriptedClient([_CustomTerminalError("nope"), Status.OK])
         retry = RetryPolicy(clock=FakeClock())
         with Pipeline(client, policies=[retry]) as p, pytest.raises(_CustomTerminalError):
+            p.run(_get(), DispatchContext(_instr("0" * 15 + "81")))
+        assert client.attempts == 1
+
+    def test_cancelled_request_with_retryable_cause_is_not_resent(self) -> None:
+        cancelled = RequestCancelledError("cancelled by caller")
+        cancelled.__cause__ = ServiceRequestError("connection aborted")
+        client = _ScriptedClient([cancelled, Status.OK])
+        retry = RetryPolicy(clock=FakeClock())
+        with Pipeline(client, policies=[retry]) as p, pytest.raises(RequestCancelledError):
             p.run(_get(), DispatchContext(_instr("0" * 15 + "81")))
         assert client.attempts == 1
 

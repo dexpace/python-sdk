@@ -146,6 +146,13 @@ class TestIsRetryable:
     def test_plain_exception_is_not_retryable(self) -> None:
         assert is_retryable(ValueError("boom")) is False
 
+    def test_terminal_flag_stops_search_through_implicit_context(self) -> None:
+        outer = ValueError("wrapper")
+        terminal = _FlaggedError("terminal", retryable=False)
+        terminal.__context__ = _FlaggedError("transient", retryable=True)
+        outer.__cause__ = terminal
+        assert is_retryable(outer) is False
+
     def test_retryable_via_explicit_cause(self) -> None:
         outer = ValueError("outer")
         outer.__cause__ = _FlaggedError("inner", retryable=True)
