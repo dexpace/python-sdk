@@ -1,18 +1,20 @@
 # Copyright (c) 2026 dexpace and Omar Aljarrah.
 # Licensed under the MIT License. See LICENSE.md in the repository root for details.
 
-"""Reconnecting Server-Sent Events client built on the sans-io parser.
+"""Server-Sent Events client built on the sans-io parser.
 
-``SseConnection`` / ``AsyncSseConnection`` drive a long-lived SSE stream
-through the pipeline and transparently reconnect when it drops, replaying the
-``Last-Event-ID`` header and honouring the server's ``retry:`` hint with
-jittered backoff. Parsing is delegated to the existing sans-io parser; this
-layer owns only the connection lifecycle.
+``SseConnection`` / ``AsyncSseConnection`` drive an SSE stream through the
+pipeline. With ``reconnect=True`` (the default), they follow browser
+``EventSource`` semantics: reconnecting on both a transient transport error and
+a clean end-of-stream, replaying ``Last-Event-ID``, honouring ``retry:`` with
+jittered backoff, and stopping permanently on HTTP ``204 No Content``. With
+``reconnect=False``, a single request runs to EOF and propagates transient
+errors unless the connection is closed.
 
-Semantics follow the browser ``EventSource``: a reconnect is attempted on both
-a transient transport error and a clean end-of-stream, while a non-success HTTP
-status is a permanent failure (raised, never retried). The caller ends the
-stream by breaking the loop (for example on a ``data: [DONE]`` sentinel).
+Non-success HTTP statuses fail permanently with ``HttpResponseError``; non-204
+success responses whose ``Content-Type`` is missing or not
+``text/event-stream`` fail permanently with ``StreamingError``. Parsing is
+delegated to the sans-io parser; this layer owns only the connection lifecycle.
 """
 
 from __future__ import annotations
@@ -22,7 +24,12 @@ import random
 import threading
 from typing import TYPE_CHECKING, cast
 
-from ...errors import HttpResponseError, ServiceRequestError, ServiceResponseError
+from ...errors import (
+    HttpResponseError,
+    ServiceRequestError,
+    ServiceResponseError,
+    StreamingError,
+)
 from ...pipeline.dispatch import (
     AsyncPipelineLike,
     SendAsync,
@@ -32,6 +39,7 @@ from ...pipeline.dispatch import (
 from ...util.clock import ASYNC_SYSTEM_CLOCK, SYSTEM_CLOCK, AsyncClock, Clock
 from ..context.dispatch_context import DispatchContext
 from ..response.async_response_body import _shielded_cleanup
+from ..response.status import Status
 from .parser import SseParser, parse_async_events
 
 if TYPE_CHECKING:
@@ -50,15 +58,55 @@ _LAST_EVENT_ID: str = "Last-Event-ID"
 _DEFAULT_RETRY_SECONDS: float = 3.0
 _DEFAULT_MAX_BACKOFF: float = 30.0
 _DEFAULT_JITTER: float = 0.1
+_SSE_MEDIA_TYPE: str = "text/event-stream"
 
 #: Transient failures that trigger a reconnect rather than propagating. A
 #: clean end-of-stream reconnects too (handled separately); anything outside
-#: this set — including ``CancelledError`` and ``HttpResponseError`` — is fatal.
+#: this set — including ``CancelledError``, ``HttpResponseError``, and
+#: ``StreamingError`` — is fatal.
 _TRANSIENT: tuple[type[BaseException], ...] = (
     ServiceRequestError,
     ServiceResponseError,
     OSError,
 )
+
+
+def _validate_event_stream_content_type(response: Response | AsyncResponse) -> None:
+    """Reject a non-204 success response whose media type is not ``text/event-stream``.
+
+    Inspects every ``Content-Type`` header value when present so duplicate
+    conflicting headers are rejected alongside single non-SSE headers. Falls
+    back to ``response.body.media_type()`` when no ``Content-Type`` header is
+    set, and rejects responses where both are absent per WHATWG EventSource
+    §9.2.
+
+    Args:
+        response: A successful non-204 HTTP response to validate.
+
+    Raises:
+        StreamingError: If ``Content-Type`` is absent or any declared media
+            type essence is not ``text/event-stream``.
+    """
+    headers = response.headers.values("Content-Type")
+    if headers:
+        for header in headers:
+            essence = header.split(";", 1)[0].strip().lower()
+            if essence != _SSE_MEDIA_TYPE:
+                raise StreamingError(
+                    f"Expected Content-Type '{_SSE_MEDIA_TYPE}' for SSE response, got {header!r}"
+                )
+        return
+    body = response.body
+    media_type = body.media_type() if body is not None else None
+    if media_type is None:
+        raise StreamingError(
+            f"Expected Content-Type '{_SSE_MEDIA_TYPE}' for SSE response, got missing Content-Type"
+        )
+    actual = f"{media_type.type}/{media_type.subtype}".lower()
+    if actual != _SSE_MEDIA_TYPE:
+        raise StreamingError(
+            f"Expected Content-Type '{_SSE_MEDIA_TYPE}' for SSE response, got '{actual}'"
+        )
 
 
 def _resume_request(initial: Request, last_event_id: str | None) -> Request:
@@ -117,6 +165,11 @@ class SseConnection:
         rand: RNG for jitter (injected for tests).
         dispatch_factory: Builds the dispatch context per connection when
             ``source`` is a pipeline. Defaults to ``DispatchContext.noop``.
+        reconnect: When ``True`` (default), automatically reconnect on clean
+            EOF and transient transport errors per EventSource semantics
+            (stopping permanently on HTTP 204). When ``False``, run a single
+            request that ends cleanly on EOF and propagates transient errors
+            unless closed.
     """
 
     __slots__ = (
@@ -131,6 +184,7 @@ class SseConnection:
         "_max_backoff",
         "_max_reconnects",
         "_rand",
+        "_reconnect",
         "_response",
         "_retry_base",
         "_send",
@@ -149,6 +203,7 @@ class SseConnection:
         clock: Clock = SYSTEM_CLOCK,
         rand: random.Random | None = None,
         dispatch_factory: Callable[[], DispatchContext] | None = None,
+        reconnect: bool = True,
     ) -> None:
         self._initial = initial_request
         self._last_event_id = last_event_id
@@ -159,6 +214,7 @@ class SseConnection:
         self._clock = clock
         self._rand = rand if rand is not None else random.Random()
         self._dispatch_factory = dispatch_factory or DispatchContext.noop
+        self._reconnect = reconnect
         self._response: Response | None = None
         # The close-once flag is guarded by an explicit lock rather than relying
         # on the GIL, so cross-thread ``close`` stays race-free on free-threaded
@@ -274,7 +330,18 @@ class SseConnection:
         try:
             while True:
                 response = self._connect(_resume_request(self._initial, self._last_event_id))
+                if response.status == Status.NO_CONTENT:
+                    self._release_reporting()
+                    return
                 progressed, error = yield from self._stream(response)
+                if not self._reconnect:
+                    if self._is_closed():
+                        self._release_reporting()
+                        return
+                    if error is not None:
+                        raise error
+                    self._release_reporting()
+                    return
                 if error is not None:
                     last_error = error
                 self._release_reporting()
@@ -305,6 +372,15 @@ class SseConnection:
         if not response.status.is_success:
             self._release()
             raise HttpResponseError(response=response)
+        if response.status != Status.NO_CONTENT:
+            if response.body is None:
+                self._release()
+                raise ServiceResponseError("SSE response has no body")
+            try:
+                _validate_event_stream_content_type(response)
+            except StreamingError as exc:
+                self._release_suppressing(exc)
+                raise
         return response
 
     def _stream(
@@ -373,6 +449,11 @@ class AsyncSseConnection:
         rand: RNG for jitter (injected for tests).
         dispatch_factory: Builds the dispatch context per connection when
             ``source`` is a pipeline. Defaults to ``DispatchContext.noop``.
+        reconnect: When ``True`` (default), automatically reconnect on clean
+            EOF and transient transport errors per EventSource semantics
+            (stopping permanently on HTTP 204). When ``False``, run a single
+            request that ends cleanly on EOF and propagates transient errors
+            unless closed.
     """
 
     __slots__ = (
@@ -387,6 +468,7 @@ class AsyncSseConnection:
         "_max_backoff",
         "_max_reconnects",
         "_rand",
+        "_reconnect",
         "_response",
         "_retry_base",
         "_send",
@@ -405,6 +487,7 @@ class AsyncSseConnection:
         clock: AsyncClock = ASYNC_SYSTEM_CLOCK,
         rand: random.Random | None = None,
         dispatch_factory: Callable[[], DispatchContext] | None = None,
+        reconnect: bool = True,
     ) -> None:
         self._initial = initial_request
         self._last_event_id = last_event_id
@@ -415,6 +498,7 @@ class AsyncSseConnection:
         self._clock = clock
         self._rand = rand if rand is not None else random.Random()
         self._dispatch_factory = dispatch_factory or DispatchContext.noop
+        self._reconnect = reconnect
         self._response: AsyncResponse | None = None
         # The close-once flag is guarded by an explicit lock, not the GIL, so
         # the slot read-and-clear stays race-free on free-threaded CPython even
@@ -519,18 +603,23 @@ class AsyncSseConnection:
             self._iterated = True
         return self._events()
 
+    def _backoff_delay(self, failures: int) -> float:
+        return _next_backoff(
+            self._retry_base, failures, self._max_backoff, self._jitter, self._rand
+        )
+
     async def _events(self) -> AsyncIterator[SseEvent]:
         failures = 0
         last_error: BaseException | None = None
         try:
             while True:
                 response = await self._connect(_resume_request(self._initial, self._last_event_id))
+                if response.status == Status.NO_CONTENT:
+                    await self._arelease_reporting()
+                    return
                 progressed = False
                 body = response.body
                 if body is None:
-                    # A body-less (but successful) SSE response is a protocol
-                    # violation: fail loudly rather than treat it as an empty
-                    # stream. The outer handler releases before propagating.
                     raise ServiceResponseError("SSE response has no body")
                 stream = parse_async_events(body.aiter_bytes())
                 try:
@@ -540,21 +629,22 @@ class AsyncSseConnection:
                             progressed = True
                             yield event
                 except _TRANSIENT as exc:
+                    if not self._reconnect:
+                        if self._is_closed():
+                            await self._arelease_reporting()
+                            return
+                        raise
                     last_error = exc
                 if stream.retry is not None:
                     self._retry_base = stream.retry / 1000.0
                 await self._arelease_reporting()
-                if self._is_closed():
+                if not self._reconnect or self._is_closed():
                     return
                 if progressed:
                     failures = 0
                 if self._max_reconnects is not None and failures >= self._max_reconnects:
                     raise ServiceResponseError("SSE reconnect budget exhausted") from last_error
-                await self._clock.sleep(
-                    _next_backoff(
-                        self._retry_base, failures, self._max_backoff, self._jitter, self._rand
-                    )
-                )
+                await self._clock.sleep(self._backoff_delay(failures))
                 failures += 1
         except BaseException as primary:
             # Every loop exit is an exception (mid-stream failure, exhausted
@@ -570,6 +660,15 @@ class AsyncSseConnection:
         if not response.status.is_success:
             await self._arelease()
             raise HttpResponseError(response=response)
+        if response.status != Status.NO_CONTENT:
+            if response.body is None:
+                await self._arelease()
+                raise ServiceResponseError("SSE response has no body")
+            try:
+                _validate_event_stream_content_type(response)
+            except StreamingError as exc:
+                await self._arelease_suppressing(exc)
+                raise
         return response
 
 

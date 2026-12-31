@@ -98,9 +98,12 @@ Each executor exposes four entry points:
   `Paginator` / `AsyncPaginator`, so the wire-exact next-request splice and
   close-ledger guarantees carry through unchanged. Each page fetch runs the full
   pipeline.
-- `events(op, input, mapper, ...)` returns the certified typed SSE connection
-  with a mapper applied, leaving the core SSE layer free of any
-  service-specific sentinel or serde convention.
+- `events(op, input, mapper, *, reconnect=False, ...)` returns the certified
+  typed SSE connection with a mapper applied, leaving the core SSE layer free
+  of any service-specific sentinel or serde convention. By default
+  (`reconnect=False`) it issues a single request and ends cleanly when the
+  server closes the stream; pass `reconnect=True` for EventSource-style
+  reconnection on body-less requests.
 
 The default handler is `DecodeSuccess` (sync) / `AsyncDecodeSuccess` (async),
 wired with the executor's `StatusErrorMap` and `serde`. Per-call keyword

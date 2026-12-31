@@ -228,7 +228,8 @@ async def test_paginate_yields_typed_pets_async() -> None:
 
 
 def test_events_streams_typed_pet_events_sync() -> None:
-    transport = _FakeTransport([_Reply(Status.OK, _sse_body())])
+    sse_headers = (("Content-Type", "text/event-stream"),)
+    transport = _FakeTransport([_Reply(Status.OK, _sse_body(), headers=sse_headers)])
     client = PetStoreClient(ServiceCore(base_url=_BASE, pipeline=Pipeline(transport)))
     with client.watch_pets() as stream:
         events = list(stream)
@@ -236,7 +237,8 @@ def test_events_streams_typed_pet_events_sync() -> None:
 
 
 async def test_events_streams_typed_pet_events_async() -> None:
-    transport = _AsyncFakeTransport([_Reply(Status.OK, _sse_body())])
+    sse_headers = (("Content-Type", "text/event-stream"),)
+    transport = _AsyncFakeTransport([_Reply(Status.OK, _sse_body(), headers=sse_headers)])
     client = AsyncPetStoreClient(
         AsyncServiceCore(base_url=_BASE, pipeline=AsyncPipeline(transport))
     )

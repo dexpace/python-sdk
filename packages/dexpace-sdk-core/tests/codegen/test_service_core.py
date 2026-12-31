@@ -202,7 +202,8 @@ async def test_paginate_walks_all_pages_async() -> None:
 
 
 def test_events_streams_mapped_values_sync() -> None:
-    transport = ScriptTransport([Reply(Status.OK, _SSE_BODY)])
+    sse_headers = (("Content-Type", "text/event-stream"),)
+    transport = ScriptTransport([Reply(Status.OK, _SSE_BODY, headers=sse_headers)])
     core = ServiceCore(base_url=_BASE, pipeline=Pipeline(transport))
     with core.events(_stream(), OperationInput(), _mapper) as stream:
         values = list(stream)
@@ -210,7 +211,8 @@ def test_events_streams_mapped_values_sync() -> None:
 
 
 async def test_events_streams_mapped_values_async() -> None:
-    transport = AsyncScriptTransport([Reply(Status.OK, _SSE_BODY)])
+    sse_headers = (("Content-Type", "text/event-stream"),)
+    transport = AsyncScriptTransport([Reply(Status.OK, _SSE_BODY, headers=sse_headers)])
     core = AsyncServiceCore(base_url=_BASE, pipeline=AsyncPipeline(transport))
     async with core.events(_stream(), OperationInput(), _mapper) as stream:
         values = [value async for value in stream]
