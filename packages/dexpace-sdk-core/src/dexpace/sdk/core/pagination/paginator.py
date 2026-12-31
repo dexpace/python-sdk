@@ -28,12 +28,13 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterable, Iterator
 from contextlib import aclosing
 from types import TracebackType
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Final, Self
 
-from ..errors import DeserializationError
+from ..errors import DeserializationError, SdkError
+from ..http.common.url import Url, _origin
 from ..http.context.dispatch_context import DispatchContext
 from ..pipeline.dispatch import (
     AsyncPipelineLike,
@@ -48,6 +49,85 @@ if TYPE_CHECKING:
     from ..http.response.async_response import AsyncResponse
     from ..http.response.response import Response
     from .strategy import PaginationStrategy
+
+type _Origin = tuple[str, str, int | None]
+
+_ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
+_DEFAULT_PORTS: Final[dict[str, int]] = {"http": 80, "https": 443}
+
+
+def _normalise_trusted_origins(origins: Iterable[str | Url]) -> frozenset[_Origin]:
+    """Validate and normalise caller-supplied ``trusted_origins`` into origin tuples."""
+    if isinstance(origins, (str, bytes)):
+        raise TypeError("trusted_origins must be an iterable of origins, not a single string")
+    normalised: set[_Origin] = set()
+    for entry in origins:
+        if isinstance(entry, str):
+            try:
+                parsed = Url.parse(entry)
+            except ValueError:
+                raise ValueError(
+                    "trusted_origins entries must be valid absolute HTTP(S) URLs"
+                ) from None
+        else:
+            parsed = entry
+        if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
+            raise ValueError("trusted_origins entries must use http or https scheme")
+        if not parsed.host or not parsed.host.strip():
+            raise ValueError("trusted_origins entries must include a host")
+        if parsed.userinfo is not None:
+            raise ValueError("trusted_origins entries must not include userinfo")
+        normalised.add(_origin(parsed))
+    return frozenset(normalised)
+
+
+def _format_origin(origin: _Origin) -> str:
+    """Format an origin tuple as ``scheme://host[:port]`` without path, query, or userinfo."""
+    scheme, host, port = origin
+    if port is None or port == _DEFAULT_PORTS.get(scheme):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _origin_matches(target: _Origin, allowed: _Origin) -> bool:
+    """Report whether ``target`` matches ``allowed`` or is a standard HTTP-to-HTTPS upgrade."""
+    if target == allowed:
+        return True
+    return allowed[0] == "http" and allowed[2] == 80 and target == ("https", allowed[1], 443)
+
+
+def _ensure_allowed_next_url(
+    url: Url,
+    *,
+    seed_origin: _Origin,
+    seed_userinfo: str | None,
+    trusted_origins: frozenset[_Origin],
+) -> None:
+    """Refuse a next-page URL whose scheme, userinfo, or origin is not trusted.
+
+    Raises a non-retryable `SdkError` with ``continuation_token=None`` so
+    credentials are never sent to a server-chosen foreign host and resuming
+    cannot re-anchor the trust root on that host.
+    """
+    if url.scheme.lower() not in _ALLOWED_SCHEMES:
+        raise SdkError(
+            f"Refusing to follow next page with unsupported scheme {url.scheme.lower()!r} "
+            f"(expected {_format_origin(seed_origin)!r})."
+        )
+    target_origin = _origin(url)
+    if url.userinfo is not None and url.userinfo != seed_userinfo:
+        raise SdkError(
+            f"Refusing to follow next page carrying unexpected userinfo for origin "
+            f"{_format_origin(target_origin)!r}."
+        )
+    if _origin_matches(target_origin, seed_origin) or any(
+        _origin_matches(target_origin, trusted) for trusted in trusted_origins
+    ):
+        return
+    raise SdkError(
+        f"Refusing to follow next page on untrusted origin {_format_origin(target_origin)!r} "
+        f"(expected {_format_origin(seed_origin)!r}); pass trusted_origins to allow it."
+    )
 
 
 def _decode_body(raw: str) -> object:
@@ -221,6 +301,11 @@ class _PageView[T]:
 class Paginator[T]:
     """Synchronous paginator over a strategy-defined page sequence.
 
+    The walk's trust root is pinned to ``initial_request``'s origin: any
+    subsequent page pointing at a different origin (other than a standard-port
+    HTTP-to-HTTPS upgrade on the same host) raises `SdkError` before the
+    request is sent unless the host is opted in via ``trusted_origins``.
+
     Args:
         source: Either a ``Pipeline`` (run once per page with a fresh
             dispatch context) or a send-callable ``Request -> Response``.
@@ -231,6 +316,8 @@ class Paginator[T]:
             means unbounded (drive it with care against open-ended APIs).
         dispatch_factory: Builds the dispatch context for each page when
             ``source`` is a ``Pipeline``. Defaults to ``DispatchContext.noop``.
+        trusted_origins: Optional additional origins (``str`` or `Url`) that
+            subsequent pages may target (still carrying credentials).
     """
 
     __slots__ = (
@@ -238,8 +325,11 @@ class Paginator[T]:
         "_initial",
         "_max_pages",
         "_page_view_taken",
+        "_seed_origin",
+        "_seed_userinfo",
         "_send",
         "_strategy",
+        "_trusted_origins",
     )
 
     def __init__(
@@ -250,6 +340,7 @@ class Paginator[T]:
         *,
         max_pages: int | None = None,
         dispatch_factory: Callable[[], DispatchContext] | None = None,
+        trusted_origins: Iterable[str | Url] = (),
     ) -> None:
         _validate_max_pages(max_pages)
         self._strategy = strategy
@@ -257,6 +348,9 @@ class Paginator[T]:
         self._max_pages = max_pages
         self._dispatch_factory = dispatch_factory or DispatchContext.noop
         self._page_view_taken = False
+        self._seed_origin = _origin(initial_request.url)
+        self._seed_userinfo = initial_request.url.userinfo
+        self._trusted_origins = _normalise_trusted_origins(trusted_origins)
         self._send = self._normalise(source)
 
     def _normalise(self, source: SyncPipelineLike | SendSync) -> SendSync:
@@ -296,6 +390,13 @@ class Paginator[T]:
         while request is not None:
             if self._max_pages is not None and count >= self._max_pages:
                 return
+            if count > 0:
+                _ensure_allowed_next_url(
+                    request.url,
+                    seed_origin=self._seed_origin,
+                    seed_userinfo=self._seed_userinfo,
+                    trusted_origins=self._trusted_origins,
+                )
             page = self._parse(self._send(request), request)
             count += 1
             yield page
@@ -421,6 +522,11 @@ class AsyncPaginator[T]:
     ``asyncio.CancelledError`` raised while a page is being fetched or parsed
     unwinds unconverted, and a page staged but not yet yielded is dropped and
     closed before the cancellation continues.
+
+    Like `Paginator`, the walk's trust root is pinned to ``initial_request``'s
+    origin and any subsequent page targeting another origin (other than a
+    standard-port HTTP-to-HTTPS upgrade on the same host) raises `SdkError`
+    before the request is sent unless opted in via ``trusted_origins``.
     """
 
     __slots__ = (
@@ -428,8 +534,11 @@ class AsyncPaginator[T]:
         "_initial",
         "_max_pages",
         "_page_view_taken",
+        "_seed_origin",
+        "_seed_userinfo",
         "_send",
         "_strategy",
+        "_trusted_origins",
     )
 
     def __init__(
@@ -440,6 +549,7 @@ class AsyncPaginator[T]:
         *,
         max_pages: int | None = None,
         dispatch_factory: Callable[[], DispatchContext] | None = None,
+        trusted_origins: Iterable[str | Url] = (),
     ) -> None:
         _validate_max_pages(max_pages)
         self._strategy = strategy
@@ -447,6 +557,9 @@ class AsyncPaginator[T]:
         self._max_pages = max_pages
         self._dispatch_factory = dispatch_factory or DispatchContext.noop
         self._page_view_taken = False
+        self._seed_origin = _origin(initial_request.url)
+        self._seed_userinfo = initial_request.url.userinfo
+        self._trusted_origins = _normalise_trusted_origins(trusted_origins)
         self._send = self._normalise(source)
 
     def _normalise(self, source: AsyncPipelineLike | SendAsync) -> SendAsync:
@@ -486,6 +599,13 @@ class AsyncPaginator[T]:
         while request is not None:
             if self._max_pages is not None and count >= self._max_pages:
                 return
+            if count > 0:
+                _ensure_allowed_next_url(
+                    request.url,
+                    seed_origin=self._seed_origin,
+                    seed_userinfo=self._seed_userinfo,
+                    trusted_origins=self._trusted_origins,
+                )
             page = await self._aparse(await self._send(request), request)
             count += 1
             yield page
