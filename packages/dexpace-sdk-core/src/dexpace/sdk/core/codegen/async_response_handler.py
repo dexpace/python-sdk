@@ -77,12 +77,11 @@ class AsyncDecodeSuccess:
     - ``SUCCESS`` (2xx): the body is read and decoded into the target type
       through the configured `Serde` and `Codec`; the response is closed on
       every path.
-    - ``ERROR`` (4xx/5xx): raises the typed error the `StatusErrorMap` maps the
-      status to. (The error's bounded body copy is only captured for a sync
-      response body; an async body yields an empty capture — a pre-existing
-      limitation of the errors layer, not introduced here.)
-    - ``UNEXPECTED`` (1xx/3xx): raises an `HttpResponseError` whose message
-      leads with the status code.
+    - ``ERROR`` (4xx/5xx): buffers the bounded error body via
+      `HttpResponseError.aread_body` before closing the response, then raises
+      the typed error the `StatusErrorMap` maps the status to.
+    - ``UNEXPECTED`` (1xx/3xx): buffers the bounded body and raises an
+      `HttpResponseError` whose message leads with the status code.
     """
 
     __slots__ = ("_codec", "_errors", "_serde")
@@ -132,7 +131,7 @@ class AsyncDecodeSuccess:
             finally:
                 await response.close()
         try:
-            self._raise_non_success(response, disposition)
+            await self._raise_non_success(response, disposition)
         finally:
             await response.close()
 
@@ -146,17 +145,15 @@ class AsyncDecodeSuccess:
         document = self._serde.deserializer.deserialize_bytes(await body.bytes())
         return self._codec.decode(document, response_type)
 
-    def _raise_non_success(
+    async def _raise_non_success(
         self, response: AsyncResponse, disposition: ResponseDisposition
     ) -> NoReturn:
-        """Raise the typed error for a non-success response.
+        """Buffer the bounded body and raise the typed error for a non-success response.
 
-        Uses `StatusErrorMap.for_status` — the non-raising, non-buffering
-        lookup — rather than the sync-typed `StatusErrorMap.raise_for`, which
-        expects a `Response`. The mapped error is constructed against the
-        `AsyncResponse` directly; the errors layer does not synchronously drain
-        an async body, so no bounded body copy is captured for an async error
-        (a pre-existing limitation of the errors layer, not introduced here).
+        Drains the bounded error body onto the constructed exception via
+        `HttpResponseError.aread_body` before the caller's ``finally`` closes
+        ``response``, so callers inspecting ``err.read_body()`` see the server's
+        payload just as on the sync path.
 
         Args:
             response: The received non-success response.
@@ -167,11 +164,15 @@ class AsyncDecodeSuccess:
             HttpResponseError: The mapped error for a 4xx/5xx status, or a
                 status-led error for a 1xx/3xx status.
         """
+        err: HttpResponseError[Any] | None = None
         if disposition is ResponseDisposition.ERROR:
             error_class = self._errors.for_status(response.status)
             if error_class is not None:
-                raise error_class(response=response)
-        raise _unexpected_status_error(response)
+                err = error_class(response=response)
+        if err is None:
+            err = _unexpected_status_error(response)
+        await err.aread_body()
+        raise err
 
 
 def _unexpected_status_error(response: AsyncResponse) -> HttpResponseError[Any]:

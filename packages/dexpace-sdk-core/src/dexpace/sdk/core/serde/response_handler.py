@@ -262,7 +262,9 @@ class DecodeSuccess:
         """
         if disposition is ResponseDisposition.ERROR:
             self._errors.raise_for(response)
-        raise _unexpected_status_error(response)
+        err = _unexpected_status_error(response)
+        err.read_body()
+        raise err
 
 
 def _unexpected_status_error(response: Response) -> HttpResponseError[Any]:

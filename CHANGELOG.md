@@ -110,6 +110,13 @@ Changed).
 
 ### Fixed
 
+- **Async HTTP error bodies** (`errors.http`, `codegen.async_response_handler`,
+  `http.sse.connection`). Added `await HttpResponseError.aread_body(...)` to
+  capture a bounded, replayable copy of an async error response body and cache
+  it for subsequent `read_body()` calls. `AsyncDecodeSuccess`, `DecodeSuccess`
+  (for unexpected statuses), `SseConnection`, and `AsyncSseConnection` now
+  buffer the error body before closing the response so callers receive the
+  server's error payload on both sync and async paths.
 - **SSE parsing** (`http.sse.parser`) now strips a leading UTF-8 byte-order mark
   and cleans up the async stream deterministically on cancellation or exit.
 - **Digest auth** (`http.auth.digest`) honours the server-advertised charset

@@ -303,8 +303,14 @@ class SseConnection:
         with self._lock:
             self._response = response
         if not response.status.is_success:
-            self._release()
-            raise HttpResponseError(response=response)
+            err = HttpResponseError(response=response)
+            try:
+                err.read_body()
+            except BaseException as exc:
+                self._release_suppressing(exc)
+                raise
+            self._release_suppressing(err)
+            raise err
         return response
 
     def _stream(
@@ -568,8 +574,14 @@ class AsyncSseConnection:
         with self._lock:
             self._response = response
         if not response.status.is_success:
-            await self._arelease()
-            raise HttpResponseError(response=response)
+            err = HttpResponseError(response=response)
+            try:
+                await err.aread_body()
+            except BaseException as exc:
+                await self._arelease_suppressing(exc)
+                raise
+            await self._arelease_suppressing(err)
+            raise err
         return response
 
 

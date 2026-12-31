@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Final, Generic, TypeVar
 
+from ..http.response.async_loggable_response_body import AsyncLoggableResponseBody
+from ..http.response.async_response_body import AsyncResponseBody
 from ..http.response.loggable_response_body import LoggableResponseBody
 from ..http.response.response_body import ResponseBody
 from .base import SdkError
@@ -164,8 +166,10 @@ class HttpResponseError(SdkError, Generic[ModelT]):  # noqa: UP046
         The first read fixes the captured bytes; a single-use response body is
         consumed by that read (call ``body_snapshot`` first if a non-consuming
         preview is needed). An already-repeatable ``LoggableResponseBody`` is
-        left readable. Async response bodies and the no-response case return
-        empty bytes rather than draining anything.
+        left readable. For an async response body, call ``await aread_body()``
+        first to populate the cache — subsequent ``read_body()`` calls then
+        replay those bytes; otherwise an uncaptured async body and the
+        no-response case return empty bytes rather than draining anything.
 
         Args:
             max_bytes: Ceiling on the captured copy. Defaults to the documented
@@ -174,7 +178,7 @@ class HttpResponseError(SdkError, Generic[ModelT]):  # noqa: UP046
 
         Returns:
             The captured body bytes, truncated to ``max_bytes``; empty when no
-            synchronously-readable body is present.
+            captured or synchronously-readable body is present.
 
         Raises:
             ValueError: If ``max_bytes`` is negative.
@@ -183,6 +187,34 @@ class HttpResponseError(SdkError, Generic[ModelT]):  # noqa: UP046
             raise ValueError(f"max_bytes must be non-negative, got {max_bytes}")
         if self._captured_body is None:
             self._captured_body = self._capture_body(max_bytes)
+        return bytes(memoryview(self._captured_body)[:max_bytes])
+
+    async def aread_body(self, max_bytes: int = ERROR_BODY_MAX_BYTES) -> bytes:
+        """Async twin of ``read_body`` for ``AsyncResponse`` bodies.
+
+        Drains the response body once, up to ``max_bytes``, and caches the
+        result on the error so both subsequent ``await aread_body()`` and
+        synchronous ``read_body()`` calls replay the captured copy. An
+        already-repeatable ``AsyncLoggableResponseBody`` is left readable. If
+        the attached response carries a sync ``ResponseBody``, delegates to the
+        sync capture path.
+
+        Args:
+            max_bytes: Ceiling on the captured copy. Defaults to
+                ``ERROR_BODY_MAX_BYTES`` (1 MiB); larger bodies are truncated
+                to this prefix.
+
+        Returns:
+            The captured body bytes, truncated to ``max_bytes``; empty when no
+            response body is present.
+
+        Raises:
+            ValueError: If ``max_bytes`` is negative.
+        """
+        if max_bytes < 0:
+            raise ValueError(f"max_bytes must be non-negative, got {max_bytes}")
+        if self._captured_body is None:
+            self._captured_body = await self._acapture_body(max_bytes)
         return bytes(memoryview(self._captured_body)[:max_bytes])
 
     def _capture_body(self, max_bytes: int) -> bytes:
@@ -205,6 +237,23 @@ class HttpResponseError(SdkError, Generic[ModelT]):  # noqa: UP046
             return capture.snapshot(max_bytes)
         finally:
             capture.close()
+
+    async def _acapture_body(self, max_bytes: int) -> bytes:
+        """Async twin of ``_capture_body`` for ``AsyncResponseBody``."""
+        if max_bytes == 0:
+            return b""
+        body = self.response.body if self.response is not None else None
+        if isinstance(body, AsyncLoggableResponseBody):
+            return await body.snapshot(max_bytes)
+        if isinstance(body, AsyncResponseBody):
+            capture = AsyncLoggableResponseBody(body, max_capture_bytes=max_bytes)
+            try:
+                return await capture.snapshot(max_bytes)
+            finally:
+                await capture.close()
+        if isinstance(body, ResponseBody):
+            return self._capture_body(max_bytes)
+        return b""
 
 
 class DecodeError(HttpResponseError[ModelT]):

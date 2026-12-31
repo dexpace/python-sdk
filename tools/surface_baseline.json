@@ -287,6 +287,7 @@
             "SdkError"
           ],
           "methods": {
+            "aread_body": "async aread_body(self, max_bytes: int) -> bytes",
             "body_snapshot": "body_snapshot(self, max_bytes: int | None) -> bytes",
             "read_body": "read_body(self, max_bytes: int) -> bytes"
           }
