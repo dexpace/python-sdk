@@ -857,3 +857,4 @@ def test_unbounded_read_detects_truncation() -> None:
     stream = _urllib_mod._ReadMappingStream(opened, expected_length=1000)  # type: ignore[arg-type]
     with pytest.raises(ServiceResponseError, match="expected 1000 bytes, received 400"):
         stream.read()
+    assert opened.closed is True

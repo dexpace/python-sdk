@@ -201,15 +201,34 @@ class _AsyncNativeResponse:
         self._released.set()
 
 
+def _declared_content_length(spec: ResponseSpec) -> int | None:
+    """Return a valid non-negative Content-Length on body-bearing specs, else ``None``."""
+    if isinstance(spec.status, int) and (100 <= spec.status < 200 or spec.status in (204, 304)):
+        return None
+    for name, value in spec.headers:
+        if name.lower() == "transfer-encoding" and "chunked" in value.lower():
+            return None
+    for name, value in spec.headers:
+        if name.lower() == "content-length":
+            try:
+                parsed = int(value)
+            except ValueError:
+                return None
+            return parsed if parsed >= 0 else None
+    return None
+
+
 class _SyncNativeReader:
     """``BinaryIO``-shaped, buffered reader over a `_SyncNativeResponse`."""
 
-    __slots__ = ("_buf", "_done", "_native")
+    __slots__ = ("_buf", "_bytes_read", "_done", "_expected_length", "_native")
 
     def __init__(self, native: _SyncNativeResponse) -> None:
         self._native = native
         self._buf = bytearray()
         self._done = False
+        self._bytes_read = 0
+        self._expected_length = _declared_content_length(native.spec)
 
     def read(self, size: int = -1) -> bytes:
         """Read up to ``size`` bytes (all when ``size`` < 0); ``b""`` at EOF."""
@@ -218,7 +237,18 @@ class _SyncNativeReader:
             chunk = self._native.next_chunk()
             if chunk is None:
                 self._done = True
+                if (
+                    not self._native.closed
+                    and self._expected_length is not None
+                    and self._bytes_read < self._expected_length
+                ):
+                    self._native.close()
+                    raise ServiceResponseError(
+                        f"Response body truncated: expected {self._expected_length} bytes, "
+                        f"received {self._bytes_read}"
+                    )
                 break
+            self._bytes_read += len(chunk)
             self._buf.extend(chunk)
         if target is None:
             out = bytes(self._buf)
@@ -237,12 +267,14 @@ class _SyncNativeReader:
 class _AsyncNativeReader:
     """``SupportsAsyncRead`` buffered reader over an `_AsyncNativeResponse`."""
 
-    __slots__ = ("_buf", "_done", "_native")
+    __slots__ = ("_buf", "_bytes_read", "_done", "_expected_length", "_native")
 
     def __init__(self, native: _AsyncNativeResponse) -> None:
         self._native = native
         self._buf = bytearray()
         self._done = False
+        self._bytes_read = 0
+        self._expected_length = _declared_content_length(native.spec)
 
     async def read(self, size: int = -1) -> bytes:
         """Read up to ``size`` bytes (all when ``size`` < 0); ``b""`` at EOF."""
@@ -251,7 +283,18 @@ class _AsyncNativeReader:
             chunk = await self._native.next_chunk()
             if chunk is None:
                 self._done = True
+                if (
+                    not self._native.closed
+                    and self._expected_length is not None
+                    and self._bytes_read < self._expected_length
+                ):
+                    await self._native.close()
+                    raise ServiceResponseError(
+                        f"Response body truncated: expected {self._expected_length} bytes, "
+                        f"received {self._bytes_read}"
+                    )
                 break
+            self._bytes_read += len(chunk)
             self._buf.extend(chunk)
         if target is None:
             out = bytes(self._buf)

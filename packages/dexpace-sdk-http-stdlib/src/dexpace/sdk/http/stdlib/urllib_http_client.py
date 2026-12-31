@@ -76,7 +76,6 @@ from dexpace.sdk.core.errors import (
 )
 from dexpace.sdk.core.http.common.headers import Headers
 from dexpace.sdk.core.http.common.protocol import Protocol
-from dexpace.sdk.core.http.request.method import Method
 from dexpace.sdk.core.http.request.request import Request
 from dexpace.sdk.core.http.response.response import Response
 from dexpace.sdk.core.http.response.response_body import ResponseBody
@@ -427,7 +426,11 @@ def _expected_body_length(request: Request, status_code: int, headers: Headers) 
     Returns:
         The expected wire byte count, or ``None`` when no length check applies.
     """
-    if request.method is Method.HEAD or 100 <= status_code < 200 or status_code in (204, 304):
+    if (
+        str(request.method).upper() == "HEAD"
+        or 100 <= status_code < 200
+        or status_code in (204, 304)
+    ):
         return None
     if _is_chunked(headers):
         return None
@@ -477,6 +480,7 @@ class _ReadMappingStream:
         except TimeoutError as err:
             raise ServiceResponseTimeoutError("Response body read timed out", error=err) from err
         except http.client.IncompleteRead as err:
+            self.close()
             raise ServiceResponseError(f"Response body truncated: {err}", error=err) from err
         except OSError as err:
             raise ServiceResponseError(f"Response body read failed: {err}", error=err) from err
@@ -484,6 +488,7 @@ class _ReadMappingStream:
         if (chunk == b"" or size < 0) and (
             self._expected_length is not None and self._bytes_read < self._expected_length
         ):
+            self.close()
             raise ServiceResponseError(
                 f"Response body truncated: expected {self._expected_length} bytes, "
                 f"received {self._bytes_read}"
