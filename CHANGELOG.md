@@ -141,6 +141,11 @@ Changed).
   `asyncio_http_client`). Both now raise a `ServiceResponseError` worded
   `Invalid status code: …` for a status outside 100–599, matching the other
   adapters.
+- **Environment-variable leak in public signatures** (`config.configuration`,
+  `util.proxy`). `Configuration.env` now uses a private `default_factory` and
+  `ProxyOptions.from_environment` defaults `env` to `None` instead of binding
+  `os.environ.get` as a default argument, so `inspect.signature`, `help()`, and
+  documentation builders no longer expose process environment variables.
 
 ### Verified
 
