@@ -15,6 +15,8 @@ import cycle between the two body modules.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import sys
 from collections.abc import Awaitable
 
 
@@ -51,25 +53,36 @@ async def _shielded_cleanup(cleanup: Awaitable[object]) -> None:
             cancellation is pending.
     """
     inner = asyncio.ensure_future(cleanup)
-    cancelled = False
-    while not inner.done():
-        try:
-            await asyncio.shield(inner)
-        except asyncio.CancelledError:
-            if inner.cancelled():
-                # The cleanup itself was cancelled, not just our wait on it.
-                raise
-            # An outer cancellation hit our wait, not the shielded cleanup.
-            # Keep waiting until the cleanup finishes, then re-raise so the
-            # cancellation continues to propagate.
-            cancelled = True
-        except Exception:
-            # The cleanup failed; ``inner`` retains the exception, surfaced
-            # below. A pending cancellation still takes precedence.
-            break
-    if cancelled:
-        raise asyncio.CancelledError
+    try:
+        await asyncio.shield(inner)
+    except asyncio.CancelledError as cancelled:
+        if inner.cancelled():
+            # The cleanup itself was cancelled, not just our wait on it.
+            raise
+        # An outer cancellation hit our wait, not the shielded cleanup. Finish
+        # the wait, then re-raise the same object: anyio only absorbs the
+        # cancellation it recognises as its own.
+        await _wait_out(inner)
+        raise cancelled
     inner.result()
+
+
+async def _wait_out(inner: asyncio.Future[object]) -> None:
+    """Wait for ``inner`` to finish, deferring any further cancellation.
+
+    asyncio delivers a cancellation once, but an anyio cancel scope delivers it
+    again on every pass of the event loop, which would make the retry loop spin.
+    anyio stops doing so inside a shielded scope, so use one when anyio is
+    already loaded (it is not a dependency).
+    """
+    anyio = sys.modules.get("anyio")
+    with anyio.CancelScope(shield=True) if anyio else contextlib.nullcontext():
+        while not inner.done():
+            # ``wait`` neither cancels ``inner`` nor raises its exception.
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait([inner])
+    if not inner.cancelled():
+        inner.exception()  # Mark as retrieved: the cancellation takes precedence.
 
 
 __all__ = ["_shielded_cleanup"]

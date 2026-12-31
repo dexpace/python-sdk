@@ -110,6 +110,9 @@ Changed).
 
 ### Fixed
 
+- Async cleanup no longer spins a CPU core while an anyio cancel scope expires,
+  and re-raises the original `CancelledError`, so the scope that cancelled can
+  absorb it (#133).
 - **SSE parsing** (`http.sse.parser`) now strips a leading UTF-8 byte-order mark
   and cleans up the async stream deterministically on cancellation or exit.
 - **Digest auth** (`http.auth.digest`) honours the server-advertised charset
