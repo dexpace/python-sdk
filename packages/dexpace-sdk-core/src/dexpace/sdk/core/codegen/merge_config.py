@@ -141,6 +141,8 @@ def _build_pipeline(
         client_identity = ClientIdentityPolicy(
             user_agent=f"{merged.user_agent_token} {default_user_agent()}"
         )
+    from ._auth_dispatch import _AuthDispatchPolicy
+
     builder = default_pipeline(
         transport,
         redirect=redirect,
@@ -148,7 +150,7 @@ def _build_pipeline(
         retry=retry,
         set_date=set_date,
         client_identity=client_identity,
-        auth=auth,
+        auth=auth if auth is not None else _AuthDispatchPolicy(),
         logging=logging,
         tracing=tracing,
     )

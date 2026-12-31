@@ -110,6 +110,13 @@ Changed).
 
 ### Fixed
 
+- **Codegen auth dispatch** (`codegen.service_core`, `codegen.async_service_core`,
+  `codegen.merge_config`, `codegen.async_merge_config`). Pipelines built by
+  `ServiceCore`, `AsyncServiceCore`, `merge_config`, and `merge_async_config`
+  now wire a `Stage.AUTH` dispatch policy that applies the auth policy resolved
+  and parked in `ctx.options["auth"]` across `execute`, `execute_request`,
+  `paginate`, and `events` (shallow-copying the policy per call so token caches
+  remain shared without mutating registered instances).
 - **SSE parsing** (`http.sse.parser`) now strips a leading UTF-8 byte-order mark
   and cleans up the async stream deterministically on cancellation or exit.
 - **Digest auth** (`http.auth.digest`) honours the server-advertised charset

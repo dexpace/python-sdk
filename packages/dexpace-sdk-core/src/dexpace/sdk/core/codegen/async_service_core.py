@@ -146,7 +146,11 @@ class AsyncServiceCore:
             self._owned_transport: AsyncHttpClient | None = None
         else:
             assert transport is not None  # narrowed by the exclusivity guard above
-            self._pipeline = default_async_pipeline(transport).build()
+            from ._auth_dispatch import _AsyncAuthDispatchPolicy
+
+            self._pipeline = default_async_pipeline(
+                transport, auth=_AsyncAuthDispatchPolicy()
+            ).build()
             self._owned_transport = transport
 
     # -- execute --------------------------------------------------------------

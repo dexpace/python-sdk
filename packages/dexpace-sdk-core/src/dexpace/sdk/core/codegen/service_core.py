@@ -145,7 +145,9 @@ class ServiceCore:
             self._owned_transport: HttpClient | None = None
         else:
             assert transport is not None  # narrowed by the exclusivity guard above
-            self._pipeline = default_pipeline(transport).build()
+            from ._auth_dispatch import _AuthDispatchPolicy
+
+            self._pipeline = default_pipeline(transport, auth=_AuthDispatchPolicy()).build()
             self._owned_transport = transport
 
     # -- execute --------------------------------------------------------------

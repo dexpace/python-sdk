@@ -178,12 +178,17 @@ stamping policy that realises it). Resolution is deliberately strict:
   failure, never a silent downgrade to the client default (which would
   authenticate with the wrong credential).
 
-The resolver only *selects* a policy; the stamping is done downstream by the M4
-auth policies (`BearerTokenPolicy`, `KeyCredentialPolicy`, `BasicAuthPolicy`).
-The petstore canary exercises all three outcomes: the operation tier winning
-over a client default, falling back to the client default when an operation
-declares none, and failing loudly when a present tier is unsatisfiable (with no
-request sent).
+The resolver selects the policy and parks it under `ctx.options["auth"]`.
+Pipelines built by `ServiceCore` / `AsyncServiceCore` (from `transport=`) and
+by `merge_config` / `merge_async_config` (when no static `auth=` is passed)
+wire a `Stage.AUTH` dispatch policy that applies that resolved policy on every
+request (shallow-copying it per call so token caches stay shared without
+mutating the registered instance). A caller supplying a custom borrowed
+`pipeline=` directly handles authentication on that pipeline. The petstore
+canary exercises all three resolution outcomes: the operation tier winning over
+a client default, falling back to the client default when an operation declares
+none, and failing loudly when a present tier is unsatisfiable (with no request
+sent).
 
 ## Service defaults (the Tier-2 seam)
 

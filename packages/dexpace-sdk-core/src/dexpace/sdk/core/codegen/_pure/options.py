@@ -22,9 +22,9 @@ if TYPE_CHECKING:
 
 __all__ = ["AUTH_OPTION_KEY", "plan_options"]
 
-#: Reserved key under which a per-call ``auth`` override is parked in the
-#: options mapping. It is threaded through the pipeline verbatim so a future
-#: auth-requirement policy (PY-M9-05) can read it; this task only parks it.
+#: Reserved key under which the resolved per-call ``auth`` policy is parked in
+#: the options mapping and consumed by the executor's ``Stage.AUTH`` dispatch
+#: policy.
 AUTH_OPTION_KEY: Final = "auth"
 
 
