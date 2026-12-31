@@ -276,6 +276,14 @@ def _response_base_url(response: HasHeaders, template_request: Request) -> Url:
     URL, against which RFC 8288 / RFC 3986 relative ``Link`` targets must be
     resolved. Header-only `HasHeaders` stubs without a ``request`` attribute
     fall back to ``template_request.url``.
+
+    Args:
+        response: The header-bearing page response (or stub).
+        template_request: The unstamped request template for this page.
+
+    Returns:
+        The answering response's URL when available, otherwise
+        ``template_request.url``.
     """
     answered = getattr(response, "request", None)
     if answered is not None:

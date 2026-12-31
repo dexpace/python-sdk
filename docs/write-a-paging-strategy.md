@@ -102,8 +102,10 @@ from-scratch `parse` only when your API fits none of these.
   unparseable next target ends the walk by returning `None` rather than raising —
   one bad value must not abort a walk that has already yielded good pages.
 - **`Link` following (PAGINATION-06)**, if your convention is header-driven:
-  resolve a relative target against the answering response's URL (falling back
-  to the template URL), and fold a multi-line `Link` header before parsing.
+  resolve a relative target against the answering response's URL
+  (`response.request.url` via `getattr(response, "request", None)` when
+  present, falling back to `template_request.url`), and fold a multi-line
+  `Link` header before parsing.
 - **Carry `raw`.** Pass the originating response through as `Page(raw=...)` so
   the paginator can close the underlying connection.
 
