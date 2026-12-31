@@ -71,6 +71,13 @@ Same layering, with `AsyncPipeline` / `AsyncPolicy` / `AsyncHttpClient` /
 `(value, ctx) -> value`) work in both sync and async pipelines — the
 async pipeline auto-awaits any coroutine return.
 
+The stateful loops — retry, redirect, and the 401/407 bearer challenge
+exchange — are each expressed once as a private sans-I/O generator driven by
+sync and async runners in `pipeline._flow`, with single-sourced configuration
+defaults across each sync/async policy pair. Control flow, error
+classification, and response-cleanup ordering therefore stay in lockstep
+across both pillars.
+
 The two pillars are at parity on observability: `default_async_pipeline`
 carries per-attempt wire logging (`AsyncLoggingPolicy`) and a per-attempt
 tracing span (`AsyncTracingPolicy`) alongside the per-operation tracer, matching

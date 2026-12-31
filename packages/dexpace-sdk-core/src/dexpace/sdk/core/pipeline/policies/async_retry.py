@@ -1,50 +1,49 @@
 # Copyright (c) 2026 dexpace and Omar Aljarrah.
 # Licensed under the MIT License. See LICENSE.md in the repository root for details.
 
-"""Async twin of ``RetryPolicy``.
+"""Async twin of `RetryPolicy`.
 
-Shares the per-attempt classification helpers with the sync variant by
-delegating into the same private methods on ``RetryPolicy``. The async
-twin reimplements only the dispatch loop (using ``await``) and the sleep
-helper (using an async sleep callable). The two-axis re-send safety gate and
-the terminal-failure trail (``_annotate_terminal_failure``) are inherited
-unchanged from the sync policy, so both stacks refuse to re-send a
-non-replayable body and surface the same prior-attempt trail on exhaustion.
+Shares both configuration defaults and the sans-I/O attempt loop with
+`RetryPolicy` by driving `self.config._attempts` through `_adrive`. This module
+supplies only the awaited transport dispatch, the async bounded sleep helper,
+and off-thread body buffering (`asyncio.to_thread`) so blocking drains never
+stall the event loop.
 
-Cancellation on the async stack is native: ``asyncio.CancelledError`` is a
-``BaseException``, so the ``except SdkError`` clause cannot catch it and a
-cancelled attempt — including one parked in the backoff ``await`` — unwinds
-immediately without a retry. No cooperative ``CancellationToken`` is needed
-here; task cancellation is the async equivalent.
-
-Auto-buffering a single-use body for replay drains a synchronous
-iterator/stream, which is blocking; the async loop offloads that drain to a
-worker thread via ``asyncio.to_thread`` so the event loop keeps running.
+Cancellation on the async stack is native: `asyncio.CancelledError` is a
+`BaseException`, so the shared loop's `except SdkError` clause cannot catch it
+and a cancelled attempt — including one parked in the backoff `await` — unwinds
+immediately without a retry.
 """
 
 from __future__ import annotations
 
 import asyncio
-import logging
 import random
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from ...errors import (
-    ClientAuthenticationError,
-    SdkError,
-    ServiceResponseTimeoutError,
-)
+from ...errors import ServiceResponseTimeoutError
 from ...util.clock import ASYNC_SYSTEM_CLOCK, AsyncClock
+from .._flow import _adrive, _Flow
+from .._pure.classifier import DEFAULT_RETRYABLE_STATUS
 from ..async_policy import AsyncPolicy
 from ..stage import Stage
-from ._history import RequestHistory
-from .redirect import resolve_http_tracer
 from .retry import (
+    _DEFAULT_BACKOFF_FACTOR,
+    _DEFAULT_BACKOFF_MAX,
+    _DEFAULT_CONNECT_RETRIES,
+    _DEFAULT_FULL_JITTER,
+    _DEFAULT_JITTER,
+    _DEFAULT_METHOD_ALLOWLIST,
+    _DEFAULT_READ_RETRIES,
+    _DEFAULT_RESPECT_RETRY_AFTER,
+    _DEFAULT_RETRY_AFTER_MAX,
+    _DEFAULT_RETRY_MODE,
+    _DEFAULT_STATUS_RETRIES,
+    _DEFAULT_TIMEOUT,
+    _DEFAULT_TOTAL_RETRIES,
     RetryMode,
     RetryPolicy,
-    _annotate_terminal_failure,
-    _StatusRetryError,
 )
 
 if TYPE_CHECKING:
@@ -52,18 +51,16 @@ if TYPE_CHECKING:
     from ...http.response.async_response import AsyncResponse
     from ..context import PipelineContext
 
-_LOGGER = logging.getLogger(__name__)
-
 
 class _SyncClockView:
     """Expose an `AsyncClock`'s synchronous readings as a sync `Clock`.
 
-    ``AsyncClock`` already provides synchronous ``now`` and ``monotonic``;
-    only ``sleep`` is awaitable. ``AsyncRetryPolicy`` drives sleeping through
-    its own async ``_sleep_bounded``, so the inner ``RetryPolicy`` config
-    never calls ``sleep``. This view threads the injected clock's wall-time
-    into that config so an HTTP-date ``Retry-After`` is measured against the
-    same clock on the async path as on the sync path.
+    `AsyncClock` already provides synchronous `now` and `monotonic`; only
+    `sleep` is awaitable. `AsyncRetryPolicy` drives sleeping through its own
+    async `_sleep_bounded`, so the inner `RetryPolicy` config never calls
+    `sleep`. This view threads the injected clock's wall-time into that config
+    so an HTTP-date `Retry-After` is measured against the same clock on the
+    async path as on the sync path.
     """
 
     __slots__ = ("_clock",)
@@ -86,12 +83,13 @@ class _SyncClockView:
 class AsyncRetryPolicy(AsyncPolicy):
     """Async retry policy.
 
-    Reuses ``RetryPolicy`` for configuration and per-attempt classification;
-    the dispatch loop is awaited and the sleep callable is async.
+    Reuses `RetryPolicy` for configuration and the shared sans-I/O attempt
+    loop; transport dispatch, response close, body buffering, and backoff sleep
+    run asynchronously via `_adrive`.
 
     Attributes:
-        config: The underlying sync ``RetryPolicy`` carrying knobs and
-            classification helpers.
+        config: The underlying sync `RetryPolicy` carrying knobs and the shared
+            retry attempt generator.
     """
 
     STAGE = Stage.RETRY
@@ -103,128 +101,82 @@ class AsyncRetryPolicy(AsyncPolicy):
     def __init__(
         self,
         *,
-        total_retries: int = 10,
-        connect_retries: int = 3,
-        read_retries: int = 3,
-        status_retries: int = 3,
-        backoff_factor: float = 0.8,
-        backoff_max: float = 120.0,
-        retry_mode: RetryMode = RetryMode.EXPONENTIAL,
-        timeout: float = 604_800,
-        method_allowlist: Iterable[str] | None = None,
-        retry_on_status_codes: Iterable[int] | None = None,
-        respect_retry_after: bool = True,
-        retry_after_max: float | None = None,
-        full_jitter: bool = True,
-        jitter: float = 0.25,
+        total_retries: int = _DEFAULT_TOTAL_RETRIES,
+        connect_retries: int = _DEFAULT_CONNECT_RETRIES,
+        read_retries: int = _DEFAULT_READ_RETRIES,
+        status_retries: int = _DEFAULT_STATUS_RETRIES,
+        backoff_factor: float = _DEFAULT_BACKOFF_FACTOR,
+        backoff_max: float = _DEFAULT_BACKOFF_MAX,
+        retry_mode: RetryMode = _DEFAULT_RETRY_MODE,
+        timeout: float = _DEFAULT_TIMEOUT,
+        method_allowlist: Iterable[str] | None = _DEFAULT_METHOD_ALLOWLIST,
+        retry_on_status_codes: Iterable[int] | None = DEFAULT_RETRYABLE_STATUS,
+        respect_retry_after: bool = _DEFAULT_RESPECT_RETRY_AFTER,
+        retry_after_max: float | None = _DEFAULT_RETRY_AFTER_MAX,
+        full_jitter: bool = _DEFAULT_FULL_JITTER,
+        jitter: float = _DEFAULT_JITTER,
         clock: AsyncClock = ASYNC_SYSTEM_CLOCK,
         rand: random.Random | None = None,
     ) -> None:
-        kwargs: dict[str, Any] = {
-            "total_retries": total_retries,
-            "connect_retries": connect_retries,
-            "read_retries": read_retries,
-            "status_retries": status_retries,
-            "backoff_factor": backoff_factor,
-            "backoff_max": backoff_max,
-            "retry_mode": retry_mode,
-            "timeout": timeout,
-            "respect_retry_after": respect_retry_after,
-            "full_jitter": full_jitter,
-            "jitter": jitter,
-        }
-        if retry_after_max is not None:
-            kwargs["retry_after_max"] = retry_after_max
-        if method_allowlist is not None:
-            kwargs["method_allowlist"] = method_allowlist
-        if retry_on_status_codes is not None:
-            kwargs["retry_on_status_codes"] = retry_on_status_codes
-        if rand is not None:
-            kwargs["rand"] = rand
-        # Thread the injected clock into the inner config so the HTTP-date
-        # ``Retry-After`` branch (``RetryPolicy._server_delay``) measures
-        # delay against the same clock as the sync policy, not wall time.
-        kwargs["clock"] = _SyncClockView(clock)
-        self.config = RetryPolicy(**kwargs)
+        self.config = RetryPolicy(
+            total_retries=total_retries,
+            connect_retries=connect_retries,
+            read_retries=read_retries,
+            status_retries=status_retries,
+            backoff_factor=backoff_factor,
+            backoff_max=backoff_max,
+            retry_mode=retry_mode,
+            timeout=timeout,
+            method_allowlist=(
+                _DEFAULT_METHOD_ALLOWLIST if method_allowlist is None else method_allowlist
+            ),
+            retry_on_status_codes=(
+                DEFAULT_RETRYABLE_STATUS if retry_on_status_codes is None else retry_on_status_codes
+            ),
+            respect_retry_after=respect_retry_after,
+            retry_after_max=(
+                _DEFAULT_RETRY_AFTER_MAX if retry_after_max is None else retry_after_max
+            ),
+            full_jitter=full_jitter,
+            jitter=jitter,
+            clock=_SyncClockView(clock),
+            rand=rand,
+        )
         self._clock = clock
 
     @classmethod
     def no_retries(cls) -> AsyncRetryPolicy:
+        """Build a policy that never retries (`total_retries=0`)."""
         return cls(total_retries=0)
 
     async def send(self, request: Request, ctx: PipelineContext) -> AsyncResponse:
-        cfg = self.config
-        settings = cfg._configure_settings(ctx.options)
-        body = request.body
-        if settings["total"] > 0 and body is not None and not body.is_replayable():
-            # ``to_replayable`` synchronously drains the sync iterator/stream
-            # backing the body. Offload that blocking read to a worker thread
-            # so the event loop is not stalled while a file or socket-backed
-            # body is buffered into memory.
-            replayed = await asyncio.to_thread(body.to_replayable)
-            request = request.with_body(replayed)
-        absolute_deadline = self._clock.monotonic() + settings["timeout"]
-        history: list[RequestHistory[AsyncResponse]] = settings["history"]
-        tracer = resolve_http_tracer(ctx)
-        while True:
-            tracer.attempt_started(len(history))
-            try:
-                response = await self.next.send(request, ctx)
-            except ClientAuthenticationError:
-                raise
-            except asyncio.CancelledError:
-                # CancelledError is a BaseException, not an SdkError, so the
-                # ``except SdkError`` below would not catch it — but an explicit
-                # re-raise documents and guarantees the invariant: a cancelled
-                # request is never retried, it propagates immediately.
-                raise
-            except SdkError as err:
-                history.append(RequestHistory(request=request, error=err))
-                if not cfg._decrement_for_error(settings, request, err):
-                    tracer.attempt_retries_exhausted()
-                    ctx.data["retry_history"] = tuple(history)
-                    _annotate_terminal_failure(err, history)
-                    raise
-                ctx.data["retry_count"] = len(history)
-                delay = cfg._delay_for(settings, None)
-                tracer.attempt_failed(err, delay)
-                await self._sleep_bounded(delay, absolute_deadline)
-                _LOGGER.debug("retrying after %s: %s", type(err).__name__, err)
-                continue
-            if not cfg._is_retry(settings, request, response):
-                ctx.data["retry_history"] = tuple(history)
-                return response
-            history.append(RequestHistory(request=request, response=response))
-            if not cfg._decrement_status(settings):
-                tracer.attempt_retries_exhausted()
-                ctx.data["retry_history"] = tuple(history)
-                return response
-            ctx.data["retry_count"] = len(history)
-            status = int(response.status)
-            # Compute the pacing delay from the still-open response, then close
-            # it in a ``finally`` so the pooled connection is released even if
-            # the delay computation throws. The return branches above keep the
-            # response open — the caller owns it.
-            try:
-                delay = cfg._delay_for(settings, response)
-            finally:
-                await response.close()
-            tracer.attempt_failed(_StatusRetryError(status), delay)
-            await self._sleep_bounded(delay, absolute_deadline)
+        """Send `request` downstream asynchronously, retrying transient failures."""
+        timeout = float(ctx.options.get("timeout", self.config.timeout))
+        absolute_deadline = self._clock.monotonic() + timeout
+        flow: _Flow[AsyncResponse] = self.config._attempts(
+            request,
+            ctx,
+            buffer_body=lambda body: asyncio.to_thread(body.to_replayable),
+        )
+        return await _adrive(
+            flow,
+            lambda req: self.next.send(req, ctx),
+            sleep=lambda delay: self._sleep_bounded(delay, absolute_deadline),
+        )
 
     async def _sleep_bounded(
         self,
         duration: float,
         absolute_deadline: float,
     ) -> None:
-        """Sleep up to ``duration`` seconds, bounded by ``absolute_deadline``.
+        """Sleep up to `duration` seconds, bounded by `absolute_deadline`.
 
-        Raises ``ServiceResponseTimeoutError`` when the retry budget is
-        exhausted — both before sleeping (deadline already past) and after
-        (deadline reached during sleep). The "response timeout" framing is
-        the more accurate label for "budget exhausted"; the prior split
-        between request- and response-timeout was a distinction without a
-        difference at this boundary.
+        Raises `ServiceResponseTimeoutError` when the retry budget is exhausted
+        — both before sleeping (deadline already past) and after (deadline
+        reached during sleep). The "response timeout" framing is the more
+        accurate label for "budget exhausted"; the prior split between request-
+        and response-timeout was a distinction without a difference at this
+        boundary.
         """
         if duration <= 0:
             return

@@ -51,7 +51,9 @@ to a foreign origin drops the credential entirely instead.
   with a refreshed token — but a single-use (non-replayable) body is
   surfaced un-replayed rather than corrupting a half-consumed stream. The
   replayed response is returned regardless of its status; there is no
-  challenge loop. Both the sync and async policies enforce this identically.
+  challenge loop. Both the sync and async policies drive this 401/407
+  exchange from a single shared internal sans-I/O generator so their
+  behaviour and cleanup ordering stay identical.
 
 ## Token cache
 

@@ -50,6 +50,8 @@ from urllib.parse import urljoin
 
 from ...http.common.url import Url, _origin
 from ...http.request.method import Method
+from ...instrumentation.noop import NOOP_HTTP_TRACER
+from .._flow import _drive, _release, _send
 from ..policy import Policy
 from ..stage import Stage
 
@@ -59,10 +61,17 @@ if TYPE_CHECKING:
     from ...http.response.response import Response
     from ...http.response.status import Status
     from ...instrumentation import HttpTracer
+    from .._flow import _Flow
     from ..context import PipelineContext
 
 
 _LOGGER = logging.getLogger(__name__)
+
+_DEFAULT_MAX_HOPS: int = 10
+_DEFAULT_FOLLOW_303: bool = True
+_DEFAULT_ALLOWED_METHODS: frozenset[Method] = frozenset({Method.GET, Method.HEAD})
+_DEFAULT_STRIP_AUTHORIZATION: bool = True
+_DEFAULT_ALLOW_SCHEME_DOWNGRADE: bool = False
 
 _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _CONTENT_HEADER_PREFIX: str = "content-"
@@ -207,11 +216,11 @@ class RedirectPolicy(Policy):
     def __init__(
         self,
         *,
-        max_hops: int = 10,
-        follow_303: bool = True,
-        allowed_methods: frozenset[Method] = frozenset({Method.GET, Method.HEAD}),
-        strip_authorization: bool = True,
-        allow_scheme_downgrade: bool = False,
+        max_hops: int = _DEFAULT_MAX_HOPS,
+        follow_303: bool = _DEFAULT_FOLLOW_303,
+        allowed_methods: frozenset[Method] = _DEFAULT_ALLOWED_METHODS,
+        strip_authorization: bool = _DEFAULT_STRIP_AUTHORIZATION,
+        allow_scheme_downgrade: bool = _DEFAULT_ALLOW_SCHEME_DOWNGRADE,
         should_redirect: RedirectPredicate | None = None,
     ) -> None:
         if max_hops < 0:
@@ -226,25 +235,42 @@ class RedirectPolicy(Policy):
     # ----- main loop ------------------------------------------------------
 
     def send(self, request: Request, ctx: PipelineContext) -> Response:
+        return _drive(self._hops(request, ctx), lambda req: self.next.send(req, ctx))
+
+    def _hops[RespT: RedirectResponse](
+        self,
+        request: Request,
+        ctx: PipelineContext,
+    ) -> _Flow[RespT]:
+        """Drive the sans-I/O redirect hop loop shared by sync and async sends."""
         tracer = resolve_http_tracer(ctx)
-        tracer.request_url_resolved(str(request.url))
-        seed_origin = _origin(request.url)
-        visited: dict[str, None] = {str(request.url): None}
+        initial_url = str(request.url) if tracer is not NOOP_HTTP_TRACER else None
+        if initial_url is not None:
+            tracer.request_url_resolved(initial_url)
+        seed_origin: tuple[str, str, int | None] | None = None
+        visited: dict[str, None] | None = None
         hops = 0
         current_request = request
         while True:
-            response = self.next.send(current_request, ctx)
+            response: RespT = yield from _send(current_request)
             if hops >= self.max_hops:
                 return response
+            candidate = self._redirect_candidate(response)
+            if candidate is None:
+                return response
+            status, location = candidate
+            if visited is None:
+                visited = {initial_url if initial_url is not None else str(request.url): None}
+            if seed_origin is None:
+                seed_origin = _origin(request.url)
             try:
                 next_request = self._decide_next(
-                    current_request, response, seed_origin, hops, tuple(visited)
+                    current_request, response, seed_origin, hops, visited, status, location
                 )
-            except RuntimeError:
-                # A body-preserving redirect with a non-replayable body cannot
-                # be reissued. Close the in-hand 3xx response before the error
-                # escapes so the connection is not leaked.
-                response.close()
+            except BaseException as exc:
+                # Close the in-hand response before a body-replay RuntimeError
+                # or custom-predicate error escapes; preserve exc if close fails.
+                yield from _release(response, primary=exc)
                 raise
             if next_request is None:
                 return response
@@ -255,12 +281,37 @@ class RedirectPolicy(Policy):
             tracer.request_url_resolved(next_key)
             # Close the intermediate response — we are not handing it back to
             # the caller. The terminal response is closed by the caller via
-            # the ``with`` block.
-            response.close()
+            # its context manager.
+            yield from _release(response)
             current_request = next_request
             hops += 1
 
     # ----- per-hop decision -----------------------------------------------
+
+    @staticmethod
+    def _extract_location(response: RedirectResponse) -> str | None:
+        """Return a non-blank `Location` header value, or `None` if absent."""
+        location = response.headers.get("Location")
+        if location is None or not location.strip():
+            return None
+        return location
+
+    def _redirect_candidate(self, response: RedirectResponse) -> tuple[int, str | None] | None:
+        """Return `(status, location)` when `response` warrants redirect evaluation.
+
+        Returns `None` on the non-redirect fast path (no custom predicate and
+        either a non-redirect status or a missing/blank `Location` header),
+        letting `_hops` skip `visited` allocation and URL serialisation.
+        """
+        status = int(response.status)
+        if self.should_redirect is not None:
+            return (status, None)
+        if status not in _REDIRECT_STATUSES:
+            return None
+        location = self._extract_location(response)
+        if location is None:
+            return None
+        return (status, location)
 
     def _decide_next(
         self,
@@ -268,30 +319,29 @@ class RedirectPolicy(Policy):
         response: RedirectResponse,
         seed_origin: tuple[str, str, int | None],
         hops: int,
-        visited: tuple[str, ...],
+        visited: dict[str, None],
+        status: int,
+        location: str | None,
     ) -> Request | None:
-        """Compute the reissued request for one hop, or ``None`` to stop.
+        """Compute the reissued request for one hop, or `None` to stop.
 
-        ``None`` means "hand the current response back unfollowed". A custom
-        ``should_redirect`` predicate, when set, fully overrides the built-in
+        `None` means "hand the current response back unfollowed". A custom
+        `should_redirect` predicate, when set, fully overrides the built-in
         follow decision; otherwise the status-code matrix decides.
 
         Raises:
             RuntimeError: 307/308 (or a predicate-authorised body-preserving
                 reissue) with a non-replayable body.
         """
-        status = int(response.status)
         predicate = self.should_redirect
         if predicate is not None:
             condition = RedirectCondition(
-                response=response, redirect_count=hops, visited_uris=visited
+                response=response, redirect_count=hops, visited_uris=tuple(visited)
             )
             if not predicate(condition):
                 return None
-        elif status not in _REDIRECT_STATUSES:
-            return None
-        location = response.headers.get("Location")
-        if location is None or not location.strip():
+            location = self._extract_location(response)
+        if location is None:
             return None
         return self._build_next_request(
             request, status, location, seed_origin, predicate_authorized=predicate is not None

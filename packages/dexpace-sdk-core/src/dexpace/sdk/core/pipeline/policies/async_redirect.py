@@ -1,44 +1,50 @@
 # Copyright (c) 2026 dexpace and Omar Aljarrah.
 # Licensed under the MIT License. See LICENSE.md in the repository root for details.
 
-"""Async twin of ``RedirectPolicy``.
+"""Async twin of `RedirectPolicy`.
 
 Mirrors `RedirectPolicy` exactly — same status-code matrix, same credential
-stripping (``Authorization`` on every reissue, ``Cookie`` /
-``Proxy-Authorization`` on a cross-origin hop judged against the seed origin),
-same HTTPS→HTTP downgrade denial, same loop guard — but ``send`` is ``async``
-and operates on ``AsyncResponse``. The per-hop decision is shared via
-delegation to a wrapped sync ``RedirectPolicy`` instance, so the behaviour is
-identical on both pillars.
+stripping (`Authorization` on every reissue, `Cookie` / `Proxy-Authorization`
+on a cross-origin hop judged against the seed origin), same HTTPS→HTTP
+downgrade denial, same loop guard — because both pillars drive the single
+sans-I/O hop generator on `RedirectPolicy` (`_hops`), differing only in the
+sync (`_drive`) vs async (`_adrive`) I/O runner.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar, Literal
 
-from ...http.common.url import _origin
-from ...http.request.method import Method
+from .._flow import _adrive
 from ..async_policy import AsyncPolicy
 from ..stage import Stage
-from .redirect import RedirectPolicy, RedirectPredicate, resolve_http_tracer
+from .redirect import (
+    _DEFAULT_ALLOW_SCHEME_DOWNGRADE,
+    _DEFAULT_ALLOWED_METHODS,
+    _DEFAULT_FOLLOW_303,
+    _DEFAULT_MAX_HOPS,
+    _DEFAULT_STRIP_AUTHORIZATION,
+    RedirectPolicy,
+)
 
 if TYPE_CHECKING:
+    from ...http.request.method import Method
     from ...http.request.request import Request
     from ...http.response.async_response import AsyncResponse
     from ..context import PipelineContext
+    from .redirect import RedirectPredicate
 
 
 class AsyncRedirectPolicy(AsyncPolicy):
     """Async redirect policy.
 
-    Reuses `RedirectPolicy` for configuration and per-hop request
-    construction (status-code matrix, credential stripping, body replay
-    check). Only the dispatch loop is awaited — ``self.next.send`` is the
-    async chain head.
+    Drives `self.config._hops` via `_adrive` against `self.next.send`, sharing
+    configuration, hop loop, credential stripping, and body replay checks with
+    `RedirectPolicy`.
 
     Attributes:
-        config: The underlying sync ``RedirectPolicy`` carrying knobs and
-            per-hop construction helpers.
+        config: The underlying sync `RedirectPolicy` carrying knobs and the
+            shared sans-I/O redirect flow.
     """
 
     STAGE: ClassVar[Literal[Stage.REDIRECT]] = Stage.REDIRECT
@@ -50,11 +56,11 @@ class AsyncRedirectPolicy(AsyncPolicy):
     def __init__(
         self,
         *,
-        max_hops: int = 10,
-        follow_303: bool = True,
-        allowed_methods: frozenset[Method] = frozenset({Method.GET, Method.HEAD}),
-        strip_authorization: bool = True,
-        allow_scheme_downgrade: bool = False,
+        max_hops: int = _DEFAULT_MAX_HOPS,
+        follow_303: bool = _DEFAULT_FOLLOW_303,
+        allowed_methods: frozenset[Method] = _DEFAULT_ALLOWED_METHODS,
+        strip_authorization: bool = _DEFAULT_STRIP_AUTHORIZATION,
+        allow_scheme_downgrade: bool = _DEFAULT_ALLOW_SCHEME_DOWNGRADE,
         should_redirect: RedirectPredicate | None = None,
     ) -> None:
         self.config = RedirectPolicy(
@@ -67,37 +73,7 @@ class AsyncRedirectPolicy(AsyncPolicy):
         )
 
     async def send(self, request: Request, ctx: PipelineContext) -> AsyncResponse:
-        cfg = self.config
-        tracer = resolve_http_tracer(ctx)
-        tracer.request_url_resolved(str(request.url))
-        seed_origin = _origin(request.url)
-        visited: dict[str, None] = {str(request.url): None}
-        hops = 0
-        current_request = request
-        while True:
-            response = await self.next.send(current_request, ctx)
-            if hops >= cfg.max_hops:
-                return response
-            try:
-                next_request = cfg._decide_next(
-                    current_request, response, seed_origin, hops, tuple(visited)
-                )
-            except RuntimeError:
-                # A body-preserving redirect with a non-replayable body cannot
-                # be reissued. Close the in-hand 3xx response before the error
-                # escapes so the connection is not leaked.
-                await response.close()
-                raise
-            if next_request is None:
-                return response
-            next_key = str(next_request.url)
-            if next_key in visited:
-                return response
-            visited[next_key] = None
-            tracer.request_url_resolved(next_key)
-            await response.close()
-            current_request = next_request
-            hops += 1
+        return await _adrive(self.config._hops(request, ctx), lambda req: self.next.send(req, ctx))
 
 
 __all__ = ["AsyncRedirectPolicy"]

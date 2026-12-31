@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ...errors import ClientAuthenticationError, ServiceRequestError
+from ...pipeline._flow import _adrive, _do, _drive, _release, _send
 from ...pipeline.async_policy import AsyncPolicy
 from ...pipeline.policy import Policy
 from ...pipeline.stage import Stage
@@ -30,11 +31,18 @@ from .token_cache import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from ...pipeline._flow import _Flow
     from ...pipeline.context import PipelineContext
     from ..common.url import Url
     from ..request.request import Request
     from ..response.async_response import AsyncResponse
     from ..response.response import Response
+
+    type _AuthResponse = Response | AsyncResponse
+    type _AuthorizeFn = Callable[[Request, PipelineContext, bool], Request | Awaitable[Request]]
+    type _ChallengeHook[RespT: _AuthResponse] = Callable[[Request, RespT], bool | Awaitable[bool]]
 
 
 class KeyCredentialPolicy(Policy):
@@ -181,74 +189,17 @@ class BearerTokenPolicy(Policy):
         self._challenge_handler = challenge_handler
 
     def send(self, request: Request, ctx: PipelineContext) -> Response:
-        request = self._authorize(request, ctx)
-        response = self.next.send(request, ctx)
-        status = int(response.status)
-        if status not in (401, 407):
-            return response
-        # On 401 the origin rejected the bearer token: drop it from the cache
-        # so a later refresh re-fetches. Evict only when the cached token still
-        # matches the one this request carried, so a stale 401 cannot discard a
-        # token a concurrent refresh already replaced. A 407 means the proxy
-        # rejected us, not the origin — leave the cached token alone.
-        if status == 401:
-            self._evict_rejected_token(request)
-        handler_header = self._apply_challenge_handler(request, response, status)
-        if handler_header is not None:
-            request = request.with_header(*handler_header)
-            # The rejected challenge response is not handed back; close it to
-            # release the pooled connection before the authenticated retry.
-            response.close()
-            response = self.next.send(request, ctx)
-            if int(response.status) not in (401, 407):
-                return response
-            raise ClientAuthenticationError(response=response)
-        if status != 401:
-            # No handler match on a 407; surface the response unchanged so
-            # callers can inspect proxy-auth failures themselves.
-            return response
-        return self._replay_on_challenge(request, response, ctx)
-
-    def _replay_on_challenge(
-        self,
-        request: Request,
-        response: Response,
-        ctx: PipelineContext,
-    ) -> Response:
-        """Consult ``on_challenge`` and replay the 401 at most once.
-
-        A 401 without a ``WWW-Authenticate`` header is surfaced unchanged and
-        the hook is never consulted. A single-use request body is likewise
-        surfaced un-replayed rather than corrupting a half-consumed stream by
-        resending it. When the hook authorizes a retry and the body is
-        replayable, the request is re-issued once with a refreshed token and
-        the resulting response is returned regardless of its status — there is
-        no challenge loop. If the hook raises, the rejected response is closed
-        before the exception propagates so its connection is not leaked.
-
-        Args:
-            request: The request that produced the 401.
-            response: The open 401 response.
-            ctx: The per-operation pipeline context.
-
-        Returns:
-            The surfaced 401, or the response from the single replay.
-        """
-        if "WWW-Authenticate" not in response.headers:
-            return response
-        if request.body is not None and not request.body.is_replayable():
-            return response
-        try:
-            proceed = self.on_challenge(request, response)
-        except BaseException:
-            response.close()
-            raise
-        if not proceed:
-            return response
-        request = self._authorize(request, ctx, force_refresh=True)
-        # Release the rejected 401 before retrying with the refreshed token.
-        response.close()
-        return self.next.send(request, ctx)
+        return _drive(
+            _bearer_exchange(
+                request,
+                ctx,
+                authorize=self._authorize,
+                evict_rejected_token=self._evict_rejected_token,
+                challenge_handler=self._challenge_handler,
+                on_challenge=self.on_challenge,
+            ),
+            lambda req: self.next.send(req, ctx),
+        )
 
     def _evict_rejected_token(self, request: Request) -> None:
         """Evict the cached token when it still matches this request's stamp.
@@ -269,34 +220,6 @@ class BearerTokenPolicy(Policy):
         self._single_flight.evict_if_matches(
             lambda cached: stamped == f"{cached.token_type} {cached.token}",
             _expired_token(),
-        )
-
-    def _apply_challenge_handler(
-        self,
-        request: Request,
-        response: Response,
-        status: int,
-    ) -> tuple[str, str] | None:
-        """Delegate to the configured ``ChallengeHandler``, if any.
-
-        Returns the ``(name, value)`` pair to stamp on the retry, or ``None``
-        when no handler is configured or the handler declines the challenge.
-        """
-        if self._challenge_handler is None:
-            return None
-        is_proxy = status == 407
-        header_name = "Proxy-Authenticate" if is_proxy else "WWW-Authenticate"
-        raw = response.headers.get(header_name)
-        if raw is None:
-            return None
-        challenges = parse_challenges(raw)
-        if not challenges or not self._challenge_handler.can_handle(challenges):
-            return None
-        return self._challenge_handler.handle(
-            request.method,
-            request.url,
-            challenges,
-            is_proxy=is_proxy,
         )
 
     def on_challenge(self, request: Request, response: Response) -> bool:
@@ -331,7 +254,6 @@ class BearerTokenPolicy(Policy):
         self,
         request: Request,
         ctx: PipelineContext,
-        *,
         force_refresh: bool = False,
     ) -> Request:
         # A redirect that crossed origin must not receive the bearer token:
@@ -411,74 +333,17 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
         self._challenge_handler = challenge_handler
 
     async def send(self, request: Request, ctx: PipelineContext) -> AsyncResponse:
-        request = await self._authorize(request, ctx)
-        response = await self.next.send(request, ctx)
-        status = int(response.status)
-        if status not in (401, 407):
-            return response
-        # On 401 the origin rejected the bearer token: drop it from the cache
-        # so a later refresh re-fetches. Evict only when the cached token still
-        # matches the one this request carried, so a stale 401 cannot discard a
-        # token a concurrent refresh already replaced. A 407 means the proxy
-        # rejected us, not the origin — leave the cached token alone.
-        if status == 401:
-            self._evict_rejected_token(request)
-        handler_header = self._apply_challenge_handler(request, response, status)
-        if handler_header is not None:
-            request = request.with_header(*handler_header)
-            # The rejected challenge response is not handed back; close it to
-            # release the pooled connection before the authenticated retry.
-            await response.close()
-            response = await self.next.send(request, ctx)
-            if int(response.status) not in (401, 407):
-                return response
-            raise ClientAuthenticationError(response=response)
-        if status != 401:
-            # No handler match on a 407; surface the response unchanged so
-            # callers can inspect proxy-auth failures themselves.
-            return response
-        return await self._replay_on_challenge(request, response, ctx)
-
-    async def _replay_on_challenge(
-        self,
-        request: Request,
-        response: AsyncResponse,
-        ctx: PipelineContext,
-    ) -> AsyncResponse:
-        """Async twin of ``BearerTokenPolicy._replay_on_challenge``.
-
-        Enforces the same gate as the sync policy: a 401 without a
-        ``WWW-Authenticate`` header is surfaced without consulting the hook, a
-        single-use body is surfaced un-replayed, and at most one replay is made
-        when the hook authorizes it, whose response is returned regardless of
-        status. Wrapping the ``await`` of ``on_challenge`` catches every hook
-        failure shape — a raised coroutine and a synchronous throw from
-        producing the coroutine alike — so the rejected response is closed
-        before the exception propagates.
-
-        Args:
-            request: The request that produced the 401.
-            response: The open 401 response.
-            ctx: The per-operation pipeline context.
-
-        Returns:
-            The surfaced 401, or the response from the single replay.
-        """
-        if "WWW-Authenticate" not in response.headers:
-            return response
-        if request.body is not None and not request.body.is_replayable():
-            return response
-        try:
-            proceed = await self.on_challenge(request, response)
-        except BaseException:
-            await response.close()
-            raise
-        if not proceed:
-            return response
-        request = await self._authorize(request, ctx, force_refresh=True)
-        # Release the rejected 401 before retrying with the refreshed token.
-        await response.close()
-        return await self.next.send(request, ctx)
+        return await _adrive(
+            _bearer_exchange(
+                request,
+                ctx,
+                authorize=self._authorize,
+                evict_rejected_token=self._evict_rejected_token,
+                challenge_handler=self._challenge_handler,
+                on_challenge=self.on_challenge,
+            ),
+            lambda req: self.next.send(req, ctx),
+        )
 
     def _evict_rejected_token(self, request: Request) -> None:
         """Evict the cached token when it still matches this request's stamp.
@@ -497,34 +362,6 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
         cached = self._cache.get(self._scopes, self._audience)
         if cached is not None and stamped == f"{cached.token_type} {cached.token}":
             self._cache.set(self._scopes, _expired_token(), self._audience)
-
-    def _apply_challenge_handler(
-        self,
-        request: Request,
-        response: AsyncResponse,
-        status: int,
-    ) -> tuple[str, str] | None:
-        """Delegate to the configured ``ChallengeHandler``, if any.
-
-        Returns the ``(name, value)`` pair to stamp on the retry, or ``None``
-        when no handler is configured or the handler declines the challenge.
-        """
-        if self._challenge_handler is None:
-            return None
-        is_proxy = status == 407
-        header_name = "Proxy-Authenticate" if is_proxy else "WWW-Authenticate"
-        raw = response.headers.get(header_name)
-        if raw is None:
-            return None
-        challenges = parse_challenges(raw)
-        if not challenges or not self._challenge_handler.can_handle(challenges):
-            return None
-        return self._challenge_handler.handle(
-            request.method,
-            request.url,
-            challenges,
-            is_proxy=is_proxy,
-        )
 
     async def on_challenge(
         self,
@@ -554,7 +391,6 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
         self,
         request: Request,
         ctx: PipelineContext,
-        *,
         force_refresh: bool = False,
     ) -> Request:
         # A redirect that crossed origin must not receive the bearer token:
@@ -570,6 +406,161 @@ class AsyncBearerTokenPolicy(AsyncPolicy):
 
         token = await self._single_flight.get_token(_provider, force=force_refresh)
         return request.with_header("Authorization", f"{token.token_type} {token.token}")
+
+
+def _bearer_exchange[RespT: _AuthResponse](
+    request: Request,
+    ctx: PipelineContext,
+    *,
+    authorize: _AuthorizeFn,
+    evict_rejected_token: Callable[[Request], None],
+    challenge_handler: ChallengeHandler | None,
+    on_challenge: _ChallengeHook[RespT],
+) -> _Flow[RespT]:
+    """Run the shared bearer authorization and 401/407 challenge exchange.
+
+    Args:
+        request: Outgoing request to authorize and dispatch.
+        ctx: Per-operation pipeline context.
+        authorize: Callable `(request, ctx, force_refresh)` stamping the token.
+        evict_rejected_token: Sync CAS cache-eviction callback run on 401.
+        challenge_handler: Optional scheme-aware 401/407 challenge handler.
+        on_challenge: Subclass hook consulted on 401 when no handler matched.
+
+    Returns:
+        The final open response.
+    """
+    request = yield from _do(lambda: authorize(request, ctx, False))
+    response: RespT = yield from _send(request)
+    status = int(response.status)
+    if status not in (401, 407):
+        return response
+    try:
+        # Only 401 invalidates the cached origin token; 407 is a proxy rejection.
+        if status == 401:
+            evict_rejected_token(request)
+        handler_header = _apply_challenge_handler(challenge_handler, request, response, status)
+    except BaseException as exc:
+        yield from _release(response, primary=exc)
+        raise
+    if handler_header is not None:
+        return (yield from _retry_with_handler(request, response, handler_header))
+    if status != 401:
+        return response
+    return (
+        yield from _replay_on_challenge(
+            request, response, ctx, authorize=authorize, on_challenge=on_challenge
+        )
+    )
+
+
+def _retry_with_handler[RespT: _AuthResponse](
+    request: Request,
+    response: RespT,
+    header: tuple[str, str],
+) -> _Flow[RespT]:
+    """Stamp a `ChallengeHandler` header, close `response`, and retry once.
+
+    Args:
+        request: Request that triggered the 401 or 407 challenge.
+        response: Rejected challenge response to close before retrying.
+        header: `(name, value)` credential header returned by the handler.
+
+    Returns:
+        The open retry response when authentication succeeds.
+
+    Raises:
+        ClientAuthenticationError: If the retry still returns 401 or 407,
+            carrying the open retry response.
+    """
+    try:
+        request = request.with_header(*header)
+    except BaseException as exc:
+        yield from _release(response, primary=exc)
+        raise
+    yield from _release(response)
+    retry_resp: RespT = yield from _send(request)
+    if int(retry_resp.status) not in (401, 407):
+        return retry_resp
+    raise ClientAuthenticationError(response=retry_resp)
+
+
+def _replay_on_challenge[RespT: _AuthResponse](
+    request: Request,
+    response: RespT,
+    ctx: PipelineContext,
+    *,
+    authorize: _AuthorizeFn,
+    on_challenge: _ChallengeHook[RespT],
+) -> _Flow[RespT]:
+    """Consult `on_challenge` and replay a 401 at most once.
+
+    Args:
+        request: Request that produced the 401.
+        response: Open 401 response.
+        ctx: Per-operation pipeline context.
+        authorize: Callable `(request, ctx, force_refresh)` stamping the token.
+        on_challenge: Challenge hook `(request, response)` returning whether
+            to replay.
+
+    Returns:
+        The surfaced 401, or the open response from the single replay.
+    """
+    if "WWW-Authenticate" not in response.headers:
+        return response
+    if request.body is not None and not request.body.is_replayable():
+        return response
+    try:
+        proceed = yield from _do(lambda: on_challenge(request, response))
+    except BaseException as exc:
+        yield from _release(response, primary=exc)
+        raise
+    if not proceed:
+        return response
+    try:
+        request = yield from _do(lambda: authorize(request, ctx, True))
+    except BaseException as exc:
+        yield from _release(response, primary=exc)
+        raise
+    yield from _release(response)
+    replayed: RespT = yield from _send(request)
+    return replayed
+
+
+def _apply_challenge_handler(
+    handler: ChallengeHandler | None,
+    request: Request,
+    response: _AuthResponse,
+    status: int,
+) -> tuple[str, str] | None:
+    """Delegate a 401/407 response to `handler`, if configured.
+
+    Args:
+        handler: Optional scheme-aware challenge handler.
+        request: Request that elicited the 401 or 407 challenge.
+        response: Response carrying the authenticate header.
+        status: Numeric HTTP status code (`401` or `407`).
+
+    Returns:
+        The `(name, value)` header pair to stamp on retry, or `None` when no
+        handler is configured or the handler declines the challenge.
+    """
+    if handler is None:
+        return None
+    is_proxy = status == 407
+    header_name = "Proxy-Authenticate" if is_proxy else "WWW-Authenticate"
+    raw = response.headers.get(header_name)
+    if raw is None:
+        return None
+    challenges = parse_challenges(raw)
+    if not challenges or not handler.can_handle(challenges):
+        return None
+    return handler.handle(
+        request.method,
+        request.url,
+        challenges,
+        is_proxy=is_proxy,
+    )
 
 
 _AUTH_ORIGIN_KEY: str = "_auth_origin"

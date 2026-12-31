@@ -39,7 +39,7 @@ from __future__ import annotations
 import logging
 import math
 import random
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
@@ -54,6 +54,7 @@ from ...errors import (
 )
 from ...http.request.method import _IDEMPOTENT_METHODS
 from ...util.clock import SYSTEM_CLOCK, CancellationToken, Clock
+from .._flow import _do, _drive, _Flow, _pause, _release, _send, _Step
 from .._pure.backoff import apply_jitter, compute_backoff
 from .._pure.classifier import DEFAULT_RETRYABLE_STATUS, is_retryable, status_is_retryable
 from .._pure.pacing import parse_rate_limit_reset, parse_retry_after, parse_retry_after_ms
@@ -64,15 +65,39 @@ from .redirect import resolve_http_tracer
 
 if TYPE_CHECKING:
     from ...http.request.request import Request
+    from ...http.request.request_body import RequestBody
     from ...http.response.response import Response
+    from ...instrumentation.http_tracer import HttpTracer
     from ..context import PipelineContext
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class RetryMode(StrEnum):
+    """Backoff schedule for `RetryPolicy`."""
+
+    EXPONENTIAL = "exponential"
+    FIXED = "fixed"
+
+
+# Single source of truth for retry configuration defaults, shared by both
+# `RetryPolicy.__init__` and `AsyncRetryPolicy.__init__`.
+_DEFAULT_TOTAL_RETRIES: Final[int] = 10
+_DEFAULT_CONNECT_RETRIES: Final[int] = 3
+_DEFAULT_READ_RETRIES: Final[int] = 3
+_DEFAULT_STATUS_RETRIES: Final[int] = 3
+_DEFAULT_BACKOFF_FACTOR: Final[float] = 0.8
+_DEFAULT_BACKOFF_MAX: Final[float] = 120.0
+_DEFAULT_RETRY_MODE: Final[RetryMode] = RetryMode.EXPONENTIAL
+_DEFAULT_TIMEOUT: Final[float] = 604_800  # 7 days, mirroring Azure's default
+_DEFAULT_RESPECT_RETRY_AFTER: Final[bool] = True
 
 #: Default ceiling, in seconds, applied to a server-supplied ``Retry-After`` or
 #: ``X-RateLimit-Reset`` delay so a buggy or hostile header cannot make the
 #: client sleep for hours. One hour is generous for legitimate rate limits.
 _DEFAULT_RETRY_AFTER_MAX: Final[float] = 3600.0
+_DEFAULT_FULL_JITTER: Final[bool] = True
+_DEFAULT_JITTER: Final[float] = 0.25
 
 #: Header carrying the epoch second at which a rate-limit window resets. Sent by
 #: GitHub, Stripe, Slack, and others alongside (or instead of) ``Retry-After``.
@@ -115,13 +140,6 @@ _DEFAULT_METHOD_ALLOWLIST: Final[frozenset[str]] = frozenset(
     method.value for method in _IDEMPOTENT_METHODS
 )
 _POST_PATCH_STATUS_RETRIES: Final[frozenset[int]] = frozenset({500, 503, 504})
-
-
-class RetryMode(StrEnum):
-    """Backoff schedule for ``RetryPolicy``."""
-
-    EXPONENTIAL = "exponential"
-    FIXED = "fixed"
 
 
 class RetryPolicy(Policy):
@@ -208,20 +226,20 @@ class RetryPolicy(Policy):
     def __init__(
         self,
         *,
-        total_retries: int = 10,
-        connect_retries: int = 3,
-        read_retries: int = 3,
-        status_retries: int = 3,
-        backoff_factor: float = 0.8,
-        backoff_max: float = 120.0,
-        retry_mode: RetryMode = RetryMode.EXPONENTIAL,
-        timeout: float = 604_800,  # 7 days, mirroring Azure's default
+        total_retries: int = _DEFAULT_TOTAL_RETRIES,
+        connect_retries: int = _DEFAULT_CONNECT_RETRIES,
+        read_retries: int = _DEFAULT_READ_RETRIES,
+        status_retries: int = _DEFAULT_STATUS_RETRIES,
+        backoff_factor: float = _DEFAULT_BACKOFF_FACTOR,
+        backoff_max: float = _DEFAULT_BACKOFF_MAX,
+        retry_mode: RetryMode = _DEFAULT_RETRY_MODE,
+        timeout: float = _DEFAULT_TIMEOUT,
         method_allowlist: Iterable[str] = _DEFAULT_METHOD_ALLOWLIST,
         retry_on_status_codes: Iterable[int] = DEFAULT_RETRYABLE_STATUS,
-        respect_retry_after: bool = True,
+        respect_retry_after: bool = _DEFAULT_RESPECT_RETRY_AFTER,
         retry_after_max: float = _DEFAULT_RETRY_AFTER_MAX,
-        full_jitter: bool = True,
-        jitter: float = 0.25,
+        full_jitter: bool = _DEFAULT_FULL_JITTER,
+        jitter: float = _DEFAULT_JITTER,
         clock: Clock = SYSTEM_CLOCK,
         rand: random.Random | None = None,
     ) -> None:
@@ -272,54 +290,121 @@ class RetryPolicy(Policy):
     # ----- main loop ------------------------------------------------------
 
     def send(self, request: Request, ctx: PipelineContext) -> Response:
-        settings = self._configure_settings(ctx.options)
+        """Send `request` downstream, retrying transient failures."""
         cancellation: CancellationToken | None = ctx.options.get("cancellation")
-        if settings["total"] > 0 and request.body is not None and not request.body.is_replayable():
-            request = request.with_body(request.body.to_replayable())
-        absolute_deadline = self._clock.monotonic() + settings["timeout"]
-        history: list[RequestHistory[Response]] = settings["history"]
+        timeout = float(ctx.options.get("timeout", self.timeout))
+        absolute_deadline = self._clock.monotonic() + timeout
+        flow: _Flow[Response] = self._attempts(
+            request,
+            ctx,
+            buffer_body=lambda body: body.to_replayable(),
+            before_attempt=lambda: _raise_if_cancelled(cancellation),
+        )
+        return _drive(
+            flow,
+            lambda req: self.next.send(req, ctx),
+            sleep=lambda delay: self._sleep_bounded(delay, absolute_deadline, cancellation),
+        )
+
+    def _attempts[RespT: _ResponseLike](
+        self,
+        request: Request,
+        ctx: PipelineContext,
+        *,
+        buffer_body: Callable[[RequestBody], RequestBody | Awaitable[RequestBody]],
+        before_attempt: Callable[[], None] | None = None,
+    ) -> _Flow[RespT]:
+        """Yield sans-I/O intents for one retryable pipeline call.
+
+        Args:
+            request: Outgoing request to dispatch and potentially replay.
+            ctx: Per-call pipeline context carrying options and shared data.
+            buffer_body: Converts a single-use body to a replayable one.
+            before_attempt: Optional pre-attempt hook (sync cancellation check).
+
+        Returns:
+            The final open response on success or exhausted status budget.
+        """
+        settings = self._configure_settings(ctx.options)
+        body = request.body
+        if settings["total"] > 0 and body is not None and not body.is_replayable():
+            replayed = yield from _do(lambda: buffer_body(body))
+            request = request.with_body(replayed)
+        history: list[RequestHistory[RespT]] = settings["history"]
         tracer = resolve_http_tracer(ctx)
         while True:
-            _raise_if_cancelled(cancellation)
+            if before_attempt is not None:
+                yield from _do(before_attempt)
             tracer.attempt_started(len(history))
             try:
-                response = self.next.send(request, ctx)
-            except ClientAuthenticationError:
+                response: RespT = yield from _send(request)
+            except (ClientAuthenticationError, RequestCancelledError):
                 raise
             except SdkError as err:
-                history.append(RequestHistory(request=request, error=err))
-                if not self._decrement_for_error(settings, request, err):
-                    tracer.attempt_retries_exhausted()
-                    ctx.data["retry_history"] = tuple(history)
-                    _annotate_terminal_failure(err, history)
+                delay = self._plan_error_retry(settings, request, ctx, history, tracer, err)
+                if delay is None:
                     raise
-                ctx.data["retry_count"] = len(history)
-                delay = self._delay_for(settings, None)
-                tracer.attempt_failed(err, delay)
-                # Sleep outside the try so a deadline crossed during the
-                # backoff raises ``ServiceResponseTimeoutError`` straight to
-                # the caller instead of being swallowed by ``except SdkError``.
-                self._sleep_bounded(delay, absolute_deadline, cancellation)
-                _LOGGER.debug("retrying after %s: %s", type(err).__name__, err)
+                retry_err = err
+            else:
+                outcome = yield from self._handle_response(
+                    settings, request, response, ctx, history, tracer
+                )
+                if outcome is not None:
+                    return outcome
                 continue
-            if not self._is_retry(settings, request, response):
-                ctx.data["retry_history"] = tuple(history)
-                return response
-            history.append(RequestHistory(request=request, response=response))
-            if not self._decrement_status(settings):
-                tracer.attempt_retries_exhausted()
-                ctx.data["retry_history"] = tuple(history)
-                return response
-            ctx.data["retry_count"] = len(history)
-            status = int(response.status)
-            # Close the intermediate response before the backoff, in a
-            # ``finally`` so it closes even if the delay computation throws.
-            try:
-                delay = self._delay_for(settings, response)
-            finally:
-                response.close()
-            tracer.attempt_failed(_StatusRetryError(status), delay)
-            self._sleep_bounded(delay, absolute_deadline, cancellation)
+            yield from _pause(delay)
+            _LOGGER.debug("retrying after %s: %s", type(retry_err).__name__, retry_err)
+
+    def _plan_error_retry[RespT: _ResponseLike](
+        self,
+        settings: dict[str, Any],
+        request: Request,
+        ctx: PipelineContext,
+        history: list[RequestHistory[RespT]],
+        tracer: HttpTracer,
+        err: SdkError,
+    ) -> float | None:
+        """Record an error attempt; return backoff delay or `None` when terminal."""
+        history.append(RequestHistory(request=request, error=err))
+        if not self._decrement_for_error(settings, request, err):
+            tracer.attempt_retries_exhausted()
+            ctx.data["retry_history"] = tuple(history)
+            _annotate_terminal_failure(err, history)
+            return None
+        ctx.data["retry_count"] = len(history)
+        delay = self._delay_for(settings, None)
+        tracer.attempt_failed(err, delay)
+        return delay
+
+    def _handle_response[RespT: _ResponseLike](
+        self,
+        settings: dict[str, Any],
+        request: Request,
+        response: RespT,
+        ctx: PipelineContext,
+        history: list[RequestHistory[RespT]],
+        tracer: HttpTracer,
+    ) -> Generator[_Step[RespT], object, RespT | None]:
+        """Return `response` when done, or close it and pause before the next try."""
+        if not self._is_retry(settings, request, response):
+            ctx.data["retry_history"] = tuple(history)
+            return response
+        history.append(RequestHistory(request=request, response=response))
+        if not self._decrement_status(settings):
+            tracer.attempt_retries_exhausted()
+            ctx.data["retry_history"] = tuple(history)
+            return response
+        ctx.data["retry_count"] = len(history)
+        status = int(response.status)
+        try:
+            delay = self._delay_for(settings, response)
+        except BaseException as exc:
+            yield from _release(response, primary=exc)
+            raise
+        yield from _release(response)
+        tracer.attempt_failed(_StatusRetryError(status), delay)
+        yield from _pause(delay)
+        return None
 
     # ----- configuration --------------------------------------------------
 
@@ -528,35 +613,28 @@ class RetryPolicy(Policy):
         absolute_deadline: float,
         cancellation: CancellationToken | None = None,
     ) -> None:
-        """Sleep for ``duration`` seconds, clamped to the absolute deadline.
+        """Sleep for `duration` seconds, clamped to the absolute deadline.
 
         Both the pre-sleep ("deadline already in the past") and post-sleep
         ("deadline reached while sleeping") cases raise
-        ``ServiceResponseTimeoutError``. The distinction is not meaningful to
-        callers — in both cases the retry budget is exhausted — and
-        ``ServiceResponseTimeoutError`` is the more accurate label for a
-        budget-exhausted condition (the chain ran out of time waiting for a
-        response, not establishing the request).
-
-        When a ``CancellationToken`` is supplied the wait runs through its
-        interruptible ``sleep`` (a ``threading.Event.wait``), so a cooperative
-        cancel from another thread aborts the backoff promptly with
-        ``RequestCancelledError`` instead of running the full delay. Cancellation
-        is discriminated by exception type, never by message text.
+        `ServiceResponseTimeoutError` — in both cases the retry budget is
+        exhausted waiting for a response. When a `CancellationToken` is
+        supplied, the wait runs through its interruptible `sleep`
+        (`threading.Event.wait`), so cooperative cancellation aborts promptly
+        with `RequestCancelledError` (discriminated by exception type, never
+        by message text).
 
         Args:
             duration: Desired sleep length in seconds. Non-positive values
                 return immediately.
-            absolute_deadline: ``Clock.monotonic()`` value beyond which the
+            absolute_deadline: `Clock.monotonic()` value beyond which the
                 retry budget is considered spent.
-            cancellation: Optional cooperative-cancellation handle. When present
-                and already cancelled, or cancelled during the wait, the backoff
-                aborts with ``RequestCancelledError``.
+            cancellation: Optional cooperative-cancellation handle.
 
         Raises:
-            RequestCancelledError: When ``cancellation`` is cancelled before or
+            RequestCancelledError: When `cancellation` is cancelled before or
                 during the wait.
-            ServiceResponseTimeoutError: When ``absolute_deadline`` is reached
+            ServiceResponseTimeoutError: When `absolute_deadline` is reached
                 before or during the sleep.
         """
         _raise_if_cancelled(cancellation)
