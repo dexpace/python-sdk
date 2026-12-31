@@ -333,8 +333,8 @@ class LinkHeaderStrategy[T]:
         """
         if target is None:
             return None
-        absolute = urljoin(str(template.url), target)
         try:
+            absolute = urljoin(str(template.url), target)
             resolved = Url.parse(absolute)
         except ValueError:
             return None
