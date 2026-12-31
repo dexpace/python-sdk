@@ -333,8 +333,11 @@ class LinkHeaderStrategy[T]:
         """
         if target is None:
             return None
-        absolute = urljoin(str(template.url), target)
         try:
+            # ``urljoin`` itself raises on some malformed targets (an invalid
+            # IPv6 literal, for instance), so it belongs inside the guard that
+            # ends the walk instead of aborting it.
+            absolute = urljoin(str(template.url), target)
             resolved = Url.parse(absolute)
         except ValueError:
             return None

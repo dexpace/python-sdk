@@ -343,3 +343,15 @@ class TestLinkHeaderStrategy:
         page = strategy.parse(_response(req, headers=headers), {"data": [1]}, req)
         assert page.next_request is None
         assert not page.has_next
+
+    @pytest.mark.req("PAGE-19")
+    def test_target_urljoin_raises_ends_sequence_without_error(self) -> None:
+        # ``urljoin`` itself raises ``ValueError`` on some malformed targets
+        # (an invalid IPv6 literal here). That failure must end the walk like
+        # any other unparseable target — the page's items are still delivered.
+        strategy: LinkHeaderStrategy[int] = LinkHeaderStrategy(items_field="data")
+        headers = Headers([("Link", '<https://[bad/x>; rel="next"')])
+        req = _request()
+        page = strategy.parse(_response(req, headers=headers), {"data": [1]}, req)
+        assert page.next_request is None
+        assert page.items == [1]
