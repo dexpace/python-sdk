@@ -184,6 +184,22 @@ def test_protocol_error_maps_to_request_error(sync_harness: SyncTransportHarness
     assert isinstance(err, ServiceRequestError)
 
 
+def test_non_http_scheme_rejected_with_sdk_error(
+    sync_harness: SyncTransportHarness,
+    tmp_path: Path,
+) -> None:
+    # Transports serve HTTP/HTTPS only; non-HTTP(S) schemes (such as file:// or
+    # ftp://) must be rejected with an SdkError without touching local files or
+    # initiating an exchange.
+    secret = tmp_path / "secret.txt"
+    secret.write_text("local secret", encoding="utf-8")
+    file_url = f"file://localhost/{secret.as_posix().lstrip('/')}"
+    for url in (file_url, "ftp://service.test/resource"):
+        err = _execute_error(sync_harness, _get(url))
+        assert isinstance(err, ServiceRequestError)
+    assert sync_harness.attempt_count() == 0
+
+
 # --------------------------------------------------------------------------- #
 # Content-Type resolution + adapter-computed framing.
 # --------------------------------------------------------------------------- #

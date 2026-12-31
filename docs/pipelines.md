@@ -74,7 +74,7 @@ one span per attempt / hop.
 | Policy                              | Purpose                                                  |
 |-------------------------------------|----------------------------------------------------------|
 | `RetryPolicy` / `AsyncRetryPolicy`  | Retry transient failures with backoff + `Retry-After`. Auto-buffers single-use request bodies when `total_retries > 0`. Retryable status set is configurable (see below). |
-| `RedirectPolicy` / `AsyncRedirectPolicy` | Follow `301`/`302`/`303`/`307`/`308`, stripping credentials across origins. The async twin is gated off by default (see below). |
+| `RedirectPolicy` / `AsyncRedirectPolicy` | Follow `301`/`302`/`303`/`307`/`308` to `http`/`https` targets only (rejecting non-HTTP(S) schemes and default-denying `https`→`http` downgrades), stripping credentials across origins. The async twin is gated off by default (see below). |
 | `LoggingPolicy` / `AsyncLoggingPolicy` | Structured request/response wire logs with URL redaction and a bounded body preview. |
 | `OperationTracingPolicy` / `AsyncOperationTracingPolicy` | Emit the per-operation lifecycle (`operation_started`, then one `operation_succeeded`/`operation_failed`) from outside the retry/redirect loop. |
 | `TracingPolicy` / `AsyncTracingPolicy` | Open a span per attempt and emit per-request tracer events; OTel semantic-conv attributes. |

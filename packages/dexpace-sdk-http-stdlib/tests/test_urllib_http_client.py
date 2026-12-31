@@ -11,11 +11,14 @@ import http.client as http_client
 import socketserver
 import threading
 import time
+import urllib.request
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
 from dexpace.sdk.core.errors import (
+    SdkError,
     ServiceRequestError,
     ServiceRequestTimeoutError,
     ServiceResponseError,
@@ -25,8 +28,10 @@ from dexpace.sdk.core.http.common import Url
 from dexpace.sdk.core.http.common.headers import Headers
 from dexpace.sdk.core.http.common.media_type import MediaType
 from dexpace.sdk.core.http.common.protocol import Protocol
+from dexpace.sdk.core.http.context import DispatchContext
 from dexpace.sdk.core.http.request import Method, Request, RequestBody
 from dexpace.sdk.core.http.response import Status
+from dexpace.sdk.core.pipeline import default_pipeline
 from dexpace.sdk.http.stdlib import UrllibHttpClient
 from dexpace.sdk.http.stdlib import urllib_http_client as _urllib_mod
 
@@ -560,3 +565,107 @@ def test_malformed_response_maps_to_service_request_error(garbled_server: str) -
     request = Request(method=Method.GET, url=Url.parse(f"{garbled_server}/"))
     with pytest.raises(ServiceRequestError):
         client.execute(request)
+
+
+def test_file_scheme_rejected_without_opening_local_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = tmp_path / "local.txt"
+    secret.write_text("local secret", encoding="utf-8")
+    opened_paths: list[str] = []
+    original = urllib.request.FileHandler.open_local_file
+
+    def spy(self: urllib.request.FileHandler, req: urllib.request.Request) -> object:
+        opened_paths.append(req.selector)
+        return original(self, req)
+
+    monkeypatch.setattr(urllib.request.FileHandler, "open_local_file", spy)
+    file_url = f"file://localhost/{secret.as_posix().lstrip('/')}"
+    with (
+        UrllibHttpClient(timeout=2.0) as client,
+        pytest.raises(ServiceRequestError) as excinfo,
+    ):
+        client.execute(Request(method=Method.GET, url=Url.parse(file_url)))
+    assert isinstance(excinfo.value, SdkError)
+    assert opened_paths == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://127.0.0.1:1/file",
+        "data://localhost/text/plain,hello",
+    ],
+)
+def test_ftp_and_data_schemes_rejected_without_invoking_handlers(
+    url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invoked: list[str] = []
+
+    def fail_ftp(self: urllib.request.FTPHandler, req: urllib.request.Request) -> object:
+        invoked.append(f"ftp:{req.full_url}")
+        raise AssertionError("FTPHandler must not be invoked")
+
+    def fail_data(self: urllib.request.DataHandler, req: urllib.request.Request) -> object:
+        invoked.append(f"data:{req.full_url}")
+        raise AssertionError("DataHandler must not be invoked")
+
+    monkeypatch.setattr(urllib.request.FTPHandler, "ftp_open", fail_ftp)
+    monkeypatch.setattr(urllib.request.DataHandler, "data_open", fail_data)
+    with (
+        UrllibHttpClient(timeout=2.0) as client,
+        pytest.raises(ServiceRequestError) as excinfo,
+    ):
+        client.execute(Request(method=Method.GET, url=Url.parse(url)))
+    assert isinstance(excinfo.value, SdkError)
+    assert invoked == []
+
+
+def test_pipeline_redirect_to_file_returns_302_without_opening_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = tmp_path / "local.txt"
+    secret.write_text("local secret", encoding="utf-8")
+    file_url = f"file://localhost/{secret.as_posix().lstrip('/')}"
+
+    class _FileRedirectHandler(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            with contextlib.suppress(OSError):
+                self.rfile.readline()
+                while True:
+                    line = self.rfile.readline()
+                    if not line or line in (b"\r\n", b"\n"):
+                        break
+            self.wfile.write(
+                f"HTTP/1.1 302 Found\r\n"
+                f"Location: {file_url}\r\n"
+                f"Content-Length: 0\r\n"
+                f"Connection: close\r\n"
+                f"\r\n".encode("ascii")
+            )
+
+    opened_paths: list[str] = []
+    original = urllib.request.FileHandler.open_local_file
+
+    def spy(self: urllib.request.FileHandler, req: urllib.request.Request) -> object:
+        opened_paths.append(req.selector)
+        return original(self, req)
+
+    monkeypatch.setattr(urllib.request.FileHandler, "open_local_file", spy)
+    server = _TestServer(("127.0.0.1", 0), _FileRedirectHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with default_pipeline(UrllibHttpClient(timeout=2.0)).build() as pipeline:
+            request = Request(method=Method.GET, url=Url.parse(f"http://127.0.0.1:{port}/"))
+            with pipeline.run(request, DispatchContext.noop()) as response:
+                assert response.status is Status.FOUND
+                assert response.headers.get("location") == file_url
+        assert opened_paths == []
+    finally:
+        server.shutdown()
+        server.server_close()

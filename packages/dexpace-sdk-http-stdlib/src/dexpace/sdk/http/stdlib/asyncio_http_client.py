@@ -74,6 +74,7 @@ _LOGGER: Final = logging.getLogger("dexpace.sdk.http.stdlib.asyncio")
 _DEFAULT_TIMEOUT: Final[float] = 30.0
 _CRLF: Final[bytes] = b"\r\n"
 _BODY_METHODS: Final[frozenset[str]] = frozenset({"POST", "PUT", "PATCH"})
+_ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 
 # Map the HTTP version token from the status line (``HTTP/1.1``) onto the
 # SDK's protocol enum. Default to HTTP/1.1 when the token is unrecognized.
@@ -374,9 +375,12 @@ def _inbound_media_type(headers: Headers) -> MediaType | None:
 
 
 def _split_url(url: Url) -> tuple[str, int, bool, str]:
+    scheme = url.scheme.lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        raise ServiceRequestError(f"Unsupported URL scheme: {url.scheme!r}")
     if not url.host:
         raise ServiceRequestError(f"URL missing host: {url!r}")
-    secure = url.scheme == "https"
+    secure = scheme == "https"
     port = url.port or (443 if secure else 80)
     path = url.path or "/"
     if len(url.query):
