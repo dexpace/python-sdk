@@ -669,3 +669,44 @@ def test_pipeline_redirect_to_file_returns_302_without_opening_file(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_env_proxy_variables_are_ignored(
+    echo_server: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Implicit HTTP_PROXY / HTTPS_PROXY env vars must never route requests."""
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    with UrllibHttpClient(timeout=2.0) as client:
+        response = client.execute(Request(method=Method.GET, url=Url.parse(f"{echo_server}/")))
+    assert response.status is Status.OK
+
+
+@pytest.mark.parametrize("url", ["file://localhost/tmp/secret", "ftp://127.0.0.1:1/file"])
+def test_non_http_scheme_rejected_without_draining_request_body(url: str) -> None:
+    """Rejected non-HTTP schemes fail before reading a streaming RequestBody."""
+    iterated = False
+
+    class _SpyBody(RequestBody):
+        def media_type(self) -> MediaType | None:
+            return None
+
+        def is_replayable(self) -> bool:
+            return False
+
+        def content_length(self) -> int:
+            return -1
+
+        def iter_bytes(self, chunk_size: int = 65536) -> Iterator[bytes]:
+            nonlocal iterated
+            iterated = True
+            yield b"payload"
+
+    request = Request(method=Method.POST, url=Url.parse(url), body=_SpyBody())
+    with (
+        UrllibHttpClient(timeout=2.0) as client,
+        pytest.raises(ServiceRequestError),
+    ):
+        client.execute(request)
+    assert iterated is False

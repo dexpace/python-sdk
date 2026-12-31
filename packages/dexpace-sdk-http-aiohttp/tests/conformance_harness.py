@@ -413,15 +413,6 @@ def _install_request_override(session: aiohttp.ClientSession, core: _HarnessCore
         timeout: aiohttp.ClientTimeout | None = None,
         allow_redirects: bool = False,
     ) -> aiohttp.ClientResponse:
-        if not url.lower().startswith(("http://", "https://")):
-            return await real_request(
-                method=method,
-                url=url,
-                headers=headers,
-                data=data,
-                timeout=timeout,
-                allow_redirects=allow_redirects,
-            )
         body = await _drain(data)
         effective_timeout = timeout.sock_read if timeout is not None else None
         core.record_sent(

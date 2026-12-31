@@ -44,15 +44,17 @@ Limitations of the underlying ``urllib.request`` transport:
   itself already lost. Not reproducible by bypassing ``http.client`` without
   abandoning ``urllib.request`` entirely, so it is documented here instead.
 
-Redirects are **not** followed by this transport, and only ``http`` / ``https``
-schemes are supported. A private ``OpenerDirector`` is assembled manually with
-only the HTTP, HTTPS, proxy (HTTP/HTTPS entries only), unknown-scheme, and HTTP
-error handlers — omitting ``HTTPRedirectHandler``, ``FileHandler``,
-``FTPHandler``, and ``DataHandler``. As a result, 3xx responses surface to the
-pipeline as ordinary ``Response`` objects (letting the redirect policy own hop
-limits, the method matrix, and cross-origin credential stripping), and
-non-HTTP(S) URLs fail via ``UnknownHandler`` as `ServiceRequestError` without
-opening local files or non-HTTP connections.
+Redirects are **not** followed by this transport, environment proxy variables
+are not read automatically (matching the SDK's opt-in-only proxy rule), and
+only ``http`` / ``https`` schemes are supported. Requests with any other scheme
+are rejected with `ServiceRequestError` before draining the request body, and
+as defense-in-depth a private ``OpenerDirector`` is assembled manually with
+only the HTTP, HTTPS, unknown-scheme, and HTTP error handlers — omitting
+``ProxyHandler``, ``HTTPRedirectHandler``, ``FileHandler``, ``FTPHandler``, and
+``DataHandler``. As a result, 3xx responses surface to the pipeline as ordinary
+``Response`` objects (letting the redirect policy own hop limits, the method
+matrix, and cross-origin credential stripping), and non-HTTP(S) URLs never open
+local files or non-HTTP connections.
 
 The response body is exposed as a `ResponseBody.from_stream` wrapper over a
 read-mapping adapter so streaming reads on the response side are possible
@@ -75,9 +77,7 @@ from urllib.request import (
     HTTPHandler,
     HTTPSHandler,
     OpenerDirector,
-    ProxyHandler,
     UnknownHandler,
-    getproxies,
 )
 from urllib.request import Request as _UrllibRequest
 
@@ -108,24 +108,18 @@ _PROTOCOL_BY_VERSION: Final[Mapping[int, Protocol]] = {
 
 
 def _build_http_opener() -> OpenerDirector:
-    """Build an opener restricted to HTTP/HTTPS with redirects disabled.
+    """Build an opener restricted to HTTP/HTTPS with redirects and env proxies disabled.
 
-    Constructs ``OpenerDirector`` explicitly with only the HTTP, HTTPS, proxy
-    (restricted to HTTP/HTTPS schemes), unknown-scheme, and HTTP error handlers.
-    Omitting ``FileHandler``, ``FTPHandler``, ``DataHandler``, and
-    ``HTTPRedirectHandler`` ensures non-HTTP(S) URLs raise ``URLError`` via
-    ``UnknownHandler`` instead of opening local files or non-HTTP connections,
-    while 3xx responses surface as ``HTTPError`` for the pipeline's redirect
-    policy to handle.
+    Constructs ``OpenerDirector`` explicitly with only the HTTP, HTTPS,
+    unknown-scheme, and HTTP error handlers. Omitting ``ProxyHandler``,
+    ``FileHandler``, ``FTPHandler``, ``DataHandler``, and
+    ``HTTPRedirectHandler`` ensures environment proxy variables are never read
+    implicitly, non-HTTP(S) URLs raise ``URLError`` via ``UnknownHandler``
+    instead of opening local files or non-HTTP connections, and 3xx responses
+    surface as ``HTTPError`` for the pipeline's redirect policy to handle.
     """
     opener = OpenerDirector()
-    proxies = {
-        scheme: target
-        for scheme, target in getproxies().items()
-        if scheme.lower() in _ALLOWED_SCHEMES
-    }
     for handler in (
-        ProxyHandler(proxies),
         UnknownHandler(),
         HTTPHandler(),
         HTTPSHandler(),
@@ -148,11 +142,13 @@ class UrllibHttpClient:
     call, streams the response into a buffered ``ResponseBody``, and maps
     urllib failure modes into the SDK error hierarchy.
 
-    Redirects are not followed at the transport layer and non-HTTP(S) schemes
-    are rejected (a private opener registers only the HTTP, HTTPS, proxy, and
-    error handlers — omitting ``HTTPRedirectHandler``, ``FileHandler``,
-    ``FTPHandler``, and ``DataHandler``), so 3xx responses reach the pipeline
-    intact and unsupported schemes raise `ServiceRequestError`.
+    Redirects are not followed at the transport layer, environment proxies are
+    not read implicitly, and non-HTTP(S) schemes are rejected before draining
+    the request body (with a private opener registering only HTTP, HTTPS,
+    unknown-scheme, and HTTP error handlers — omitting ``ProxyHandler``,
+    ``HTTPRedirectHandler``, ``FileHandler``, ``FTPHandler``, and
+    ``DataHandler``), so 3xx responses reach the pipeline intact and
+    unsupported schemes raise `ServiceRequestError`.
 
     See the module docstring for the full list of underlying ``urllib``
     limitations (no streaming uploads, coarse timeouts, multi-value
@@ -181,8 +177,8 @@ class UrllibHttpClient:
         Exception-mapping matrix (native cause -> SDK type):
 
         - Connection refused / DNS failure / unsupported URL scheme
-          (``URLError`` wrapping a non-timeout ``OSError`` or an unknown-scheme
-          reason from ``UnknownHandler``) -> `ServiceRequestError`.
+          (early scheme guard or ``URLError`` wrapping a non-timeout
+          ``OSError`` / unknown-scheme reason) -> `ServiceRequestError`.
         - Connect-phase timeout (``URLError(reason=TimeoutError)``) ->
           `ServiceRequestTimeoutError`. Discriminated from a bare
           ``TimeoutError`` by *type* (``isinstance(err.reason,
@@ -209,6 +205,8 @@ class UrllibHttpClient:
         """
         if self._closed:
             raise ServiceRequestError("UrllibHttpClient is closed")
+        if request.url.scheme.lower() not in _ALLOWED_SCHEMES:
+            raise ServiceRequestError(f"Unsupported URL scheme: {request.url.scheme!r}")
         timeout = request.timeout if request.timeout is not None else self.timeout
         raw = _build_urllib_request(request)
         try:

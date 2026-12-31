@@ -533,3 +533,14 @@ class TestCredentialHygieneBattery:
         )
         assert downgrade_resp.status is Status.FOUND
         assert len(downgrade_client.requests) == 1
+
+    async def test_scheme_relative_location_preserves_scheme_and_follows(self) -> None:
+        client = _ScriptedAsyncClient(
+            [_Hop(Status.FOUND, "//other.example.com/next"), _Hop(Status.OK)],
+        )
+        response = await _run(
+            client, AsyncRedirectPolicy(), _request(url="https://example.com/start")
+        )
+        assert response.status is Status.OK
+        assert len(client.requests) == 2
+        assert str(client.requests[1].url) == "https://other.example.com/next"

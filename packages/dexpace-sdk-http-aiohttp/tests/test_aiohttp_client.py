@@ -549,3 +549,33 @@ async def test_content_encoding_drops_misleading_content_length(base_url: str) -
             assert response.body.content_length() == -1
             payload = await response.body.bytes()
             assert payload == b"decompressed-payload" * 64
+
+
+@pytest.mark.parametrize("scheme", ["ws", "wss"])
+async def test_non_http_scheme_ws_rejected_without_connecting(scheme: str) -> None:
+    """Direct ws:// and wss:// requests must fail before opening a socket."""
+    import asyncio as _asyncio
+
+    connections = 0
+
+    async def _accept(
+        _reader: _asyncio.StreamReader,
+        writer: _asyncio.StreamWriter,
+    ) -> None:
+        nonlocal connections
+        connections += 1
+        writer.close()
+        await writer.wait_closed()
+
+    server = await _asyncio.start_server(_accept, "127.0.0.1", 0)
+    port = int(server.sockets[0].getsockname()[1])
+    try:
+        async with AiohttpHttpClient(timeout=2.0) as client:
+            with pytest.raises(ServiceRequestError, match="Unsupported URL scheme"):
+                await client.execute(
+                    Request(method=Method.GET, url=Url.parse(f"{scheme}://127.0.0.1:{port}/"))
+                )
+        assert connections == 0
+    finally:
+        server.close()
+        await server.wait_closed()
