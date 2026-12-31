@@ -28,9 +28,10 @@ _ALL_CROSS_ORIGIN_CREDENTIAL_HEADERS: tuple[str, ...] = (
     *_CROSS_ORIGIN_CREDENTIAL_HEADERS,
 )
 
-#: ``ctx.data`` flag set by redirect policies while dispatching a cross-origin
-#: hop with ``strip_authorization=True``, signalling the terminal transport
-#: runner to strip any known credential headers added by inner policies.
+#: ``ctx.data`` flag latched monotonically to ``True`` by redirect policies
+#: once a hop crosses the seed origin with ``strip_authorization=True``,
+#: signalling the terminal transport runner to strip all known credential
+#: headers added by inner policies for that hop and all subsequent hops.
 _CROSS_ORIGIN_STRIP_KEY: str = "_cross_origin_strip_credentials"
 
 

@@ -13,14 +13,15 @@ Credential hygiene follows the same rules as browsers / OkHttp / the JDK:
   same-origin hop and the 303 GET rebuild. Re-stamping a credential for a
   known origin is the auth layer's job (a downstream auth policy re-applies it
   for same-origin reissues), not the redirect layer's.
-- On a **cross-origin** hop the origin-scoped ``Cookie``,
-  ``Proxy-Authorization``, ``X-Api-Key``, ``Api-Key``, and ``X-Auth-Token``
-  headers are additionally stripped (both on reissue and again right before
-  transport, so custom policies inside the redirect stage cannot leak them to
-  a foreign host). Cross-origin is judged against the **seed** (original)
-  request origin — the RFC 6454 ``(scheme, host, effective_port)`` tuple — not
-  the immediately preceding hop, so a same-origin sub-redirect that lands back
-  on a foreign host cannot re-expose the caller's credentials.
+- On a **cross-origin** hop the origin-scoped ``Proxy-Authorization``,
+  ``Cookie``, ``X-Api-Key``, ``Api-Key``, and ``X-Auth-Token`` headers are
+  additionally stripped (both on reissue and, together with ``Authorization``,
+  again right before transport so custom policies inside the redirect stage
+  cannot leak them to a foreign host). Cross-origin is judged against the
+  **seed** (original) request origin — the RFC 6454
+  ``(scheme, host, effective_port)`` tuple — and latched monotonically once
+  crossed, so neither a foreign sub-redirect nor a bounce-back to the seed
+  origin (``A -> B -> A``) can re-expose the caller's credentials.
 - ``userinfo`` in the ``Location`` URL is always discarded.
 - An HTTPS→HTTP scheme downgrade is rejected by default (the hop is not
   followed); ``allow_scheme_downgrade=True`` permits it but logs a warning.
@@ -172,12 +173,15 @@ class RedirectPolicy(Policy):
         allowed_methods: Methods that are followed on ``301`` / ``302`` /
             ``307`` / ``308``. ``303`` is always rewritten to ``GET`` (which
             is implicitly allowed). Defaults to ``{GET, HEAD}``.
-        strip_authorization: When ``True`` (the default), the ``Authorization``
-            header is stripped before **every** reissue and the origin-scoped
-            ``Cookie`` / ``Proxy-Authorization`` headers are additionally
-            stripped on a cross-origin reissue. Set ``False`` to never strip
-            any credential, e.g. when the caller has audited every destination
-            in the chain.
+        strip_authorization: When ``True`` (the default), ``Authorization`` is
+            stripped before **every** reissue, and ``Proxy-Authorization``,
+            ``Cookie``, ``X-Api-Key``, ``Api-Key``, and ``X-Auth-Token`` are
+            additionally stripped once a redirect crosses the seed origin (and
+            on all subsequent hops in the call, including a bounce-back to the
+            seed origin). All six headers are also enforced pre-transport so
+            inner custom policies cannot re-stamp them after a cross-origin
+            hop. Set ``False`` to never strip any credential, e.g. when the
+            caller has audited every destination in the chain.
         allow_scheme_downgrade: When ``False`` (the default), an HTTPS→HTTP
             scheme downgrade on a hop is not followed (the current response is
             handed back). When ``True``, the downgrade is followed and a
@@ -231,6 +235,7 @@ class RedirectPolicy(Policy):
         tracer.request_url_resolved(str(request.url))
         seed_origin = _origin(request.url)
         visited: dict[str, None] = {str(request.url): None}
+        crossed_origin = bool(ctx.data.get(_CROSS_ORIGIN_STRIP_KEY, False))
         hops = 0
         current_request = request
         while True:
@@ -239,7 +244,12 @@ class RedirectPolicy(Policy):
                 return response
             try:
                 next_request = self._decide_next(
-                    current_request, response, seed_origin, hops, tuple(visited)
+                    current_request,
+                    response,
+                    seed_origin,
+                    hops,
+                    tuple(visited),
+                    crossed_origin=crossed_origin,
                 )
             except RuntimeError:
                 # A body-preserving redirect with a non-replayable body cannot
@@ -258,8 +268,10 @@ class RedirectPolicy(Policy):
             # the caller. The terminal response is closed by the caller via
             # the ``with`` block.
             response.close()
-            if self.strip_authorization:
-                ctx.data[_CROSS_ORIGIN_STRIP_KEY] = seed_origin != _origin(next_request.url)
+            if seed_origin != _origin(next_request.url):
+                crossed_origin = True
+                if self.strip_authorization:
+                    ctx.data[_CROSS_ORIGIN_STRIP_KEY] = True
             current_request = next_request
             hops += 1
 
@@ -272,6 +284,8 @@ class RedirectPolicy(Policy):
         seed_origin: tuple[str, str, int | None],
         hops: int,
         visited: tuple[str, ...],
+        *,
+        crossed_origin: bool = False,
     ) -> Request | None:
         """Compute the reissued request for one hop, or ``None`` to stop.
 
@@ -297,7 +311,12 @@ class RedirectPolicy(Policy):
         if location is None or not location.strip():
             return None
         return self._build_next_request(
-            request, status, location, seed_origin, predicate_authorized=predicate is not None
+            request,
+            status,
+            location,
+            seed_origin,
+            predicate_authorized=predicate is not None,
+            crossed_origin=crossed_origin,
         )
 
     # ----- per-hop reissue construction -----------------------------------
@@ -310,21 +329,15 @@ class RedirectPolicy(Policy):
         seed_origin: tuple[str, str, int | None],
         *,
         predicate_authorized: bool = False,
+        crossed_origin: bool = False,
     ) -> Request | None:
-        """Construct the reissued request for one redirect hop.
+        """Construct the reissued request for one hop, or ``None`` to stop.
 
-        Returns ``None`` when the redirect should not be followed — a malformed
-        ``Location`` that cannot be resolved, a denied HTTPS→HTTP downgrade, a
-        method not in ``allowed_methods`` for 301/302/307/308, or
-        ``follow_303`` being ``False`` for 303. ``predicate_authorized``
-        bypasses the method-allowlist and ``follow_303`` gates (the caller's
-        predicate already decided to follow). The caller treats ``None`` as
-        "stop and hand back the current response unfollowed", leaving that
-        response open.
-
-        Cross-origin is judged against ``seed_origin`` (the original request's
-        origin), not this hop's origin, so a same-origin sub-redirect on a
-        foreign host still strips origin-scoped credentials.
+        Returns ``None`` on an unresolvable ``Location``, a denied HTTPS→HTTP
+        downgrade, a disallowed method, or ``follow_303=False`` (the latter
+        two are bypassed when ``predicate_authorized`` is ``True``). Once
+        ``crossed_origin`` is latched or ``next_url`` leaves ``seed_origin``,
+        cross-origin credential stripping stays active even on bounce-backs.
 
         Raises:
             RuntimeError: 307/308 (or a predicate-authorised reissue) with a
@@ -333,10 +346,6 @@ class RedirectPolicy(Policy):
         try:
             next_url = self._resolve_location(request.url, location)
         except ValueError:
-            # A malformed Location header (bad scheme/host, un-parseable
-            # authority, …) has no resolvable target. Signal "do not follow" so
-            # the loop hands the response back unfollowed and open — the same
-            # disposition as loop detection / max-hops exhaustion.
             return None
         if self._is_scheme_downgrade(request.url, next_url):
             if not self.allow_scheme_downgrade:
@@ -347,13 +356,11 @@ class RedirectPolicy(Policy):
                 request.url.host,
                 next_url.host,
             )
-        cross_origin = seed_origin != _origin(next_url)
+        cross_origin = crossed_origin or seed_origin != _origin(next_url)
         if status == 303:
             if not predicate_authorized and not self.follow_303:
                 return None
             return self._reissue_as_get(request, next_url, cross_origin=cross_origin)
-        # 301, 302, 307, 308 (and any predicate-authorised status) require the
-        # original method to be allowed unless a predicate overrode the gate.
         if not predicate_authorized and request.method not in self.allowed_methods:
             return None
         return self._reissue_preserving_body(request, next_url, cross_origin=cross_origin)
@@ -378,14 +385,17 @@ class RedirectPolicy(Policy):
     def _strip_credentials(self, request: Request, *, cross_origin: bool) -> Request:
         """Strip credential headers from a reissued request.
 
-        ``Authorization`` is stripped on every reissue; the origin-scoped
-        ``Cookie`` / ``Proxy-Authorization`` headers are additionally stripped
-        when the reissue crosses origin. All stripping is gated by
-        ``strip_authorization``.
+        ``Authorization`` is stripped on every reissue; ``Proxy-Authorization``,
+        ``Cookie``, ``X-Api-Key``, ``Api-Key``, and ``X-Auth-Token`` are
+        additionally stripped when ``cross_origin`` is ``True`` (once any hop
+        in the call has crossed the seed origin). All stripping is gated by
+        ``strip_authorization``; the terminal transport runner also strips all
+        six headers pre-transport once the cross-origin latch is set.
 
         Args:
             request: The request being reissued.
-            cross_origin: Whether the reissue crosses the seed origin.
+            cross_origin: Whether this hop (or an earlier hop in the call)
+                crossed the seed origin.
         """
         if not self.strip_authorization:
             return request

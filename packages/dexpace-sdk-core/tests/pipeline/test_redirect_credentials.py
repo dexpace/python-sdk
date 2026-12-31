@@ -201,43 +201,69 @@ async def test_caller_api_key_headers_stripped_on_port_and_scheme_change(mode: s
     assert "Api-Key" not in seen_scheme[1].headers
 
 
+_ALL_CREDENTIAL_HEADERS: tuple[tuple[str, str], ...] = (
+    ("Authorization", "Bearer INNER-AUTH"),
+    ("Cookie", "session=INNER-COOKIE"),
+    ("Proxy-Authorization", "Basic INNER-PROXY"),
+    ("X-Api-Key", "INNER-1"),
+    ("Api-Key", "INNER-2"),
+    ("X-Auth-Token", "INNER-3"),
+)
+
+
+def _stamp_all_credentials(request: Request, ctx: CallContext) -> Request:
+    del ctx
+    for name, value in _ALL_CREDENTIAL_HEADERS:
+        request = request.with_header(name, value)
+    return request.with_header("X-Keep", "ok")
+
+
+async def _run_with_inner_policy(
+    mode: str,
+    request: Request,
+    inner_policy: Any,
+    *script: tuple[int, Sequence[tuple[str, str]], bytes],
+    strip_authorization: bool = True,
+) -> tuple[Response | AsyncResponse, list[Request]]:
+    """Run ``request`` with a redirect policy and a custom inner policy."""
+    if mode == "sync":
+        transport = _FakeSyncClient(*script)
+        policies: list[Any] = [
+            RedirectPolicy(strip_authorization=strip_authorization),
+            inner_policy,
+        ]
+        with Pipeline(transport, policies=policies) as pipeline:
+            resp = pipeline.run(request, DispatchContext.noop())
+        return resp, transport.seen
+    async_transport = _FakeAsyncClient(*script)
+    async_policies: list[Any] = [
+        AsyncRedirectPolicy(strip_authorization=strip_authorization),
+        inner_policy,
+    ]
+    async with AsyncPipeline(async_transport, policies=async_policies) as async_pipeline:
+        async_resp = await async_pipeline.run(request, DispatchContext.noop())
+    return async_resp, async_transport.seen
+
+
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_custom_inner_policy_credential_headers_stripped_cross_origin(mode: str) -> None:
-    def stamp_custom_creds(request: Request, ctx: CallContext) -> Request:
-        del ctx
-        return (
-            request.with_header("X-Api-Key", "INNER-1")
-            .with_header("Api-Key", "INNER-2")
-            .with_header("X-Auth-Token", "INNER-3")
-            .with_header("X-Keep", "ok")
-        )
-
-    script: tuple[tuple[int, Sequence[tuple[str, str]], bytes], ...] = (
+    resp, seen = await _run_with_inner_policy(
+        mode,
+        _req(),
+        _stamp_all_credentials,
         (302, [("Location", "https://evil.example/x")], b""),
         (302, [("Location", "https://evil.example/y")], b""),
         (200, [], b""),
     )
-    if mode == "sync":
-        transport = _FakeSyncClient(*script)
-        policies: list[Any] = [RedirectPolicy(), stamp_custom_creds]
-        with Pipeline(transport, policies=policies) as pipeline:
-            resp: Response | AsyncResponse = pipeline.run(_req(), DispatchContext.noop())
-        seen = transport.seen
-    else:
-        async_transport = _FakeAsyncClient(*script)
-        async_policies: list[Any] = [AsyncRedirectPolicy(), stamp_custom_creds]
-        async with AsyncPipeline(async_transport, policies=async_policies) as async_pipeline:
-            resp = await async_pipeline.run(_req(), DispatchContext.noop())
-        seen = async_transport.seen
 
     assert resp.status is Status.OK
     assert len(seen) == 3
-    assert seen[0].headers.get("X-Api-Key") == "INNER-1"
+    for name, value in _ALL_CREDENTIAL_HEADERS:
+        assert seen[0].headers.get(name) == value
     for hop in seen[1:]:
         assert hop.url.host == "evil.example"
-        assert "X-Api-Key" not in hop.headers
-        assert "Api-Key" not in hop.headers
-        assert "X-Auth-Token" not in hop.headers
+        for name, _ in _ALL_CREDENTIAL_HEADERS:
+            assert name not in hop.headers
         assert hop.headers.get("X-Keep") == "ok"
 
 
@@ -247,25 +273,87 @@ async def test_custom_inner_policy_credential_headers_kept_same_origin(mode: str
         del ctx
         return request.with_header("X-Api-Key", "INNER-1")
 
-    script: tuple[tuple[int, Sequence[tuple[str, str]], bytes], ...] = (
+    _, seen = await _run_with_inner_policy(
+        mode,
+        _req(),
+        stamp_key,
         (302, [("Location", "https://api.example.com/b")], b""),
         (200, [], b""),
     )
-    if mode == "sync":
-        transport = _FakeSyncClient(*script)
-        with Pipeline(transport, policies=[RedirectPolicy(), stamp_key]) as pipeline:
-            pipeline.run(_req(), DispatchContext.noop())
-        seen = transport.seen
-    else:
-        async_transport = _FakeAsyncClient(*script)
-        async with AsyncPipeline(
-            async_transport, policies=[AsyncRedirectPolicy(), stamp_key]
-        ) as async_pipeline:
-            await async_pipeline.run(_req(), DispatchContext.noop())
-        seen = async_transport.seen
 
     assert seen[0].headers.get("X-Api-Key") == "INNER-1"
     assert seen[1].headers.get("X-Api-Key") == "INNER-1"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bounce_back_caller_credential_headers_remain_stripped(mode: str) -> None:
+    req = _req(headers=[*_ALL_CREDENTIAL_HEADERS, ("X-Request-Id", "keep-me")])
+    resp, seen = await _run_default(
+        mode,
+        req,
+        (302, [("Location", "https://evil.example/bounce")], b""),
+        (302, [("Location", "https://api.example.com/back")], b""),
+        (200, [], b""),
+    )
+
+    assert resp.status is Status.OK
+    assert len(seen) == 3
+    for name, value in _ALL_CREDENTIAL_HEADERS:
+        assert seen[0].headers.get(name) == value
+    assert seen[1].url.host == "evil.example"
+    assert seen[2].url.host == "api.example.com"
+    for hop in seen[1:]:
+        for name, _ in _ALL_CREDENTIAL_HEADERS:
+            assert name not in hop.headers
+        assert hop.headers.get("X-Request-Id") == "keep-me"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bounce_back_custom_inner_policy_credential_headers_remain_stripped(
+    mode: str,
+) -> None:
+    resp, seen = await _run_with_inner_policy(
+        mode,
+        _req(),
+        _stamp_all_credentials,
+        (302, [("Location", "https://evil.example/bounce")], b""),
+        (302, [("Location", "https://api.example.com/back")], b""),
+        (200, [], b""),
+    )
+
+    assert resp.status is Status.OK
+    assert len(seen) == 3
+    for name, value in _ALL_CREDENTIAL_HEADERS:
+        assert seen[0].headers.get(name) == value
+    assert seen[1].url.host == "evil.example"
+    assert seen[2].url.host == "api.example.com"
+    for hop in seen[1:]:
+        for name, _ in _ALL_CREDENTIAL_HEADERS:
+            assert name not in hop.headers
+        assert hop.headers.get("X-Keep") == "ok"
+
+
+def test_build_next_request_strips_credentials_on_bounce_back_when_latched() -> None:
+    from dexpace.sdk.core.http.common.url import _origin
+
+    seed = _origin(Url.parse("https://api.example.com/a"))
+    req_on_foreign = _req(
+        url="https://evil.example/bounce",
+        headers=[*_ALL_CREDENTIAL_HEADERS, ("X-Keep", "ok")],
+    )
+    reissued = RedirectPolicy()._build_next_request(
+        req_on_foreign,
+        302,
+        "https://api.example.com/back",
+        seed,
+        crossed_origin=True,
+    )
+
+    assert reissued is not None
+    assert reissued.url.host == "api.example.com"
+    for name, _ in _ALL_CREDENTIAL_HEADERS:
+        assert name not in reissued.headers
+    assert reissued.headers.get("X-Keep") == "ok"
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

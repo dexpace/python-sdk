@@ -4,12 +4,14 @@
 """Async twin of ``RedirectPolicy``.
 
 Mirrors `RedirectPolicy` exactly — same status-code matrix, same credential
-stripping (``Authorization`` on every reissue, ``Cookie`` /
-``Proxy-Authorization`` on a cross-origin hop judged against the seed origin),
-same HTTPS→HTTP downgrade denial, same loop guard — but ``send`` is ``async``
-and operates on ``AsyncResponse``. The per-hop decision is shared via
-delegation to a wrapped sync ``RedirectPolicy`` instance, so the behaviour is
-identical on both pillars.
+stripping (``Authorization`` on every reissue; ``Proxy-Authorization``,
+``Cookie``, ``X-Api-Key``, ``Api-Key``, and ``X-Auth-Token`` once a hop
+crosses the seed origin, latched monotonically across any bounce-back and
+enforced again pre-transport against inner custom policies), same HTTPS→HTTP
+downgrade denial, same loop guard — but ``send`` is ``async`` and operates on
+``AsyncResponse``. The per-hop decision is shared via delegation to a wrapped
+sync ``RedirectPolicy`` instance, so the behaviour is identical on both
+pillars.
 """
 
 from __future__ import annotations
@@ -73,6 +75,7 @@ class AsyncRedirectPolicy(AsyncPolicy):
         tracer.request_url_resolved(str(request.url))
         seed_origin = _origin(request.url)
         visited: dict[str, None] = {str(request.url): None}
+        crossed_origin = bool(ctx.data.get(_CROSS_ORIGIN_STRIP_KEY, False))
         hops = 0
         current_request = request
         while True:
@@ -81,7 +84,12 @@ class AsyncRedirectPolicy(AsyncPolicy):
                 return response
             try:
                 next_request = cfg._decide_next(
-                    current_request, response, seed_origin, hops, tuple(visited)
+                    current_request,
+                    response,
+                    seed_origin,
+                    hops,
+                    tuple(visited),
+                    crossed_origin=crossed_origin,
                 )
             except RuntimeError:
                 # A body-preserving redirect with a non-replayable body cannot
@@ -97,8 +105,10 @@ class AsyncRedirectPolicy(AsyncPolicy):
             visited[next_key] = None
             tracer.request_url_resolved(next_key)
             await response.close()
-            if cfg.strip_authorization:
-                ctx.data[_CROSS_ORIGIN_STRIP_KEY] = seed_origin != _origin(next_request.url)
+            if seed_origin != _origin(next_request.url):
+                crossed_origin = True
+                if cfg.strip_authorization:
+                    ctx.data[_CROSS_ORIGIN_STRIP_KEY] = True
             current_request = next_request
             hops += 1
 
