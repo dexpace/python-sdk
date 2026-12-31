@@ -53,6 +53,13 @@ str(tag)  # '"abc"'
 HttpRange(0, 100).to_header_value()  # "bytes=0-99"
 ```
 
+`Url.parse` and `QueryParams.parse` retain the raw query string verbatim on the
+wire (keeping `+`, bare flags, and original parameter ordering intact) until
+edited via `with_added`, `with_set`, or `without`; programmatically constructed
+and edited `QueryParams` render with strict RFC 3986 encoding (spaces as `%20`,
+literal `+` as `%2B`). Equality, hashing, and lookups always operate on the
+decoded pairs.
+
 `RequestConditions` bundles `If-Match` / `If-None-Match` /
 `If-Modified-Since` / `If-Unmodified-Since` and applies them onto a
 request:

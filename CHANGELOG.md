@@ -141,6 +141,14 @@ Changed).
   `asyncio_http_client`). Both now raise a `ServiceResponseError` worded
   `Invalid status code: …` for a status outside 100–599, matching the other
   adapters.
+- **Parsed URL query-string preservation** (`http.common.url`). `QueryParams.parse`
+  (and `Url.parse`) now retain the raw parsed query string verbatim until edited
+  via `with_added`, `with_set`, or `without`, preventing untouched parsed URLs
+  (such as `Link` headers, redirects, and signed URLs) from having `+`
+  re-encoded as `%2B`, bare flags rewritten with `=`, or repeated names
+  regrouped on the wire. Equality, hashing, and lookups remain on the decoded
+  pairs, and programmatically constructed or edited `QueryParams` continue to
+  render with strict RFC 3986 encoding.
 
 ### Verified
 

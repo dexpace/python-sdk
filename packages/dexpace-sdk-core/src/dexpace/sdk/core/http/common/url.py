@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Self
+from typing import Final, Self
 from urllib.parse import urlsplit
 
 from furl import furl as _furl
@@ -16,6 +17,43 @@ from ._query_codec import parse_query, render_query
 
 type _QueryValue = str | Iterable[str]
 type _QueryEntries = Mapping[str, _QueryValue] | Iterable[tuple[str, _QueryValue]]
+
+# Wire-safe ASCII query characters: RFC 3986 §3.4 ``query``
+# (``pchar / "/" / "?"``) plus ``[`` and ``]``. Any bare ``%`` not followed by
+# two ASCII hex digits and any character outside this set (spaces, ``#``,
+# C0/DEL controls including NUL and CRLF, unsafe ASCII delimiters, and
+# non-ASCII text) is UTF-8 percent-encoded when storing a parsed query's raw
+# wire text.
+_RAW_QUERY_UNSAFE_RE: Final[re.Pattern[str]] = re.compile(
+    r"%(?![0-9A-Fa-f]{2})|[^A-Za-z0-9\-._~!$&'()*+,;=:@/?\[\]%]+",
+    re.ASCII,
+)
+
+
+def _percent_encode_match(match: re.Match[str]) -> str:
+    """Percent-encode a matched wire-unsafe run as upper-case UTF-8 ``%XX``."""
+    return "".join(f"%{byte:02X}" for byte in match.group(0).encode("utf-8"))
+
+
+def _normalize_raw_query(raw: str) -> str:
+    """Normalise a parsed raw query string so it is wire-safe.
+
+    Existing valid ``%XX`` percent-escapes and wire-safe ASCII query characters
+    (RFC 3986 §3.4 ``pchar / "/" / "?"`` plus ``[`` and ``]``) are preserved
+    verbatim — keeping ``+``, bare flags, escape casing, and parameter order
+    intact. Spaces, ``#``, C0/DEL controls (including NUL and CRLF), bare ``%``
+    not followed by two hex digits, unsafe ASCII delimiters, and non-ASCII
+    characters are UTF-8 percent-encoded with upper-case hex.
+
+    Args:
+        raw: The raw query string with any leading ``?`` already stripped.
+
+    Returns:
+        The wire-safe query string.
+    """
+    if not raw:
+        return ""
+    return _RAW_QUERY_UNSAFE_RE.sub(_percent_encode_match, raw)
 
 
 class QueryParams:
@@ -28,12 +66,17 @@ class QueryParams:
     Unlike ``Headers``, names are case-sensitive — RFC 3986 §3.4 makes
     case-sensitivity URL-scheme-defined and the HTTP/HTTPS schemes do not
     canonicalise. Compare names exactly as written.
+
+    Instances built via ``QueryParams.parse`` preserve the wire-normalised raw
+    query string until edited; equality, hashing, and lookups always operate on
+    the decoded parameter pairs.
     """
 
-    __slots__ = ("_data", "_hash")
+    __slots__ = ("_data", "_hash", "_raw")
 
     _data: tuple[tuple[str, tuple[str, ...]], ...]
     _hash: int | None
+    _raw: str | None
 
     def __init__(self, entries: _QueryEntries | None = None) -> None:
         data: dict[str, tuple[str, ...]] = {}
@@ -49,6 +92,7 @@ class QueryParams:
                     data[name] = (*existing, *value)
         object.__setattr__(self, "_data", tuple(data.items()))
         object.__setattr__(self, "_hash", None)
+        object.__setattr__(self, "_raw", None)
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError(f"{type(self).__name__} is immutable")
@@ -137,13 +181,19 @@ class QueryParams:
         return _construct_query(type(self), entries)
 
     def encode(self) -> str:
-        """Render to a strict RFC 3986 query string (no leading ``?``).
+        """Render to a wire query string (no leading ``?``).
 
-        Uses the pure, furl-free query codec: a space renders as ``%20`` (never
-        ``+``) and a ``+`` as ``%2B``, so the output is a true query component
-        rather than an ``application/x-www-form-urlencoded`` payload. Insertion
-        order is preserved verbatim.
+        An instance created via ``QueryParams.parse`` returns its
+        wire-normalised raw query string until edited with ``with_added``,
+        ``with_set``, or ``without``. Programmatically constructed or edited
+        instances render via the pure, furl-free RFC 3986 query codec: a space
+        renders as ``%20`` (never ``+``) and a ``+`` as ``%2B``, so the output
+        is a true query component rather than an
+        ``application/x-www-form-urlencoded`` payload, with insertion order
+        preserved verbatim.
         """
+        if self._raw is not None:
+            return self._raw
         return render_query(self.flatten())
 
     def __str__(self) -> str:
@@ -173,10 +223,20 @@ class QueryParams:
         UTF-8 decoded, a wire ``+`` stays a literal ``+`` (it is NOT
         form-decoded to a space, unlike ``parse_qsl``), and a bare flag with no
         ``=`` becomes a present empty-string value distinct from an absent name.
+
+        Wire-safe query characters and valid ``%XX`` percent-escapes (stripped
+        of any leading ``?``) are preserved verbatim so ``encode()``
+        round-trips untouched parsed queries without re-encoding ``+`` to
+        ``%2B``, appending ``=`` to bare flags, or regrouping repeated names;
+        wire-unsafe characters (spaces, ``#``, control bytes, bare ``%``,
+        non-ASCII) are percent-encoded. Editing the result clears the raw text
+        and re-renders through the strict RFC 3986 codec.
         """
         if raw.startswith("?"):
             raw = raw[1:]
-        return cls(parse_query(raw))
+        instance = cls(parse_query(raw))
+        object.__setattr__(instance, "_raw", _normalize_raw_query(raw))
+        return instance
 
     @classmethod
     def empty(cls) -> QueryParams:
@@ -190,6 +250,7 @@ def _construct_query[Q: QueryParams](
     instance = cls.__new__(cls)
     object.__setattr__(instance, "_data", data)
     object.__setattr__(instance, "_hash", None)
+    object.__setattr__(instance, "_raw", None)
     return instance
 
 
