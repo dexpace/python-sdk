@@ -560,3 +560,50 @@ def test_malformed_response_maps_to_service_request_error(garbled_server: str) -
     request = Request(method=Method.GET, url=Url.parse(f"{garbled_server}/"))
     with pytest.raises(ServiceRequestError):
         client.execute(request)
+
+
+def test_url_userinfo_becomes_basic_authorization_header() -> None:
+    """URL userinfo is sent as Basic auth, matching httpx and requests."""
+    seen: list[tuple[str, str | None]] = []
+
+    class _AuthHandler(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            request_line = self.rfile.readline().decode("latin-1", errors="replace")
+            target = request_line.split(" ")[1] if " " in request_line else ""
+            auth: str | None = None
+            while True:
+                line = self.rfile.readline()
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+                name, _, value = line.decode("latin-1", errors="replace").partition(":")
+                if name.lower().strip() == "authorization":
+                    auth = value.strip()
+            seen.append((target, auth))
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+    server = _TestServer(("127.0.0.1", 0), _AuthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = int(server.server_address[1])
+        client = UrllibHttpClient(timeout=2.0)
+        request = Request(method=Method.GET, url=Url.parse(f"http://user:pw@127.0.0.1:{port}/"))
+        with client, client.execute(request) as response:
+            assert response.status is Status.OK
+        assert seen == [("/", "Basic dXNlcjpwdw==")]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_explicit_authorization_header_is_not_overwritten_by_userinfo() -> None:
+    request = Request(
+        method=Method.GET,
+        url=Url.parse("http://user:pw@example.com/"),
+        headers=Headers([("Authorization", "Bearer token")]),
+    )
+    from dexpace.sdk.http.stdlib.urllib_http_client import _build_urllib_request
+
+    built = _build_urllib_request(request)
+    assert built.full_url == "http://example.com/"
+    assert built.headers["Authorization"] == "Bearer token"
