@@ -123,22 +123,21 @@ def is_retryable(error: BaseException) -> bool:
 
     Walks ``error`` and, transitively, its ``__cause__`` (explicit
     ``raise ... from ...``) then ``__context__`` (implicit chaining) links,
-    returning ``True`` as soon as a node presents as retryable via the
-    ``Retryable`` protocol. The walk tracks visited exceptions by identity, so
+    stopping at the first exception that implements the ``Retryable``
+    protocol. The walk tracks visited exceptions by identity, so
     a self-referential or cyclic chain terminates rather than looping forever.
 
     Args:
         error: The exception to classify.
 
     Returns:
-        ``True`` when ``error`` or any exception reachable through its cause
-        chain is a ``Retryable`` with a truthy ``retryable`` flag.
+        The first explicit retryability flag, or ``False`` if none is found.
     """
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, Retryable) and current.retryable:
-            return True
+        if isinstance(current, Retryable):
+            return current.retryable
         current = current.__cause__ or current.__context__
     return False
