@@ -463,3 +463,67 @@ async def test_async_exception_mapping_matrix(
         request = Request(method=Method.GET, url=Url.parse("http://example.test/"))
         with pytest.raises(expected):
             await client.execute(request)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+async def test_async_real_socket_sse_events_arrive_incrementally(chunked: bool) -> None:
+    """Real socket SSE events arrive before EOF for async httpx (#151)."""
+    import socket
+    import threading
+
+    from dexpace.sdk.core.http.sse import AsyncSseConnection
+
+    ack = threading.Event()
+    srv = socket.create_server(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+
+    def _serve() -> None:
+        conn, _ = srv.accept()
+        with conn:
+            conn.recv(65536)
+            if chunked:
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                for n in range(2):
+                    if n > 0 and not ack.wait(timeout=2.0):
+                        return
+                    payload = f"data: {n}\n\n".encode()
+                    conn.sendall(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+                conn.sendall(b"0\r\n\r\n")
+            else:
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                for n in range(2):
+                    if n > 0 and not ack.wait(timeout=2.0):
+                        return
+                    conn.sendall(f"data: {n}\n\n".encode())
+
+    worker = threading.Thread(target=_serve, daemon=True)
+    worker.start()
+    try:
+        request = Request(method=Method.GET, url=Url.parse(f"http://127.0.0.1:{port}/"))
+        received: list[str] = []
+        async with (
+            AsyncHttpxHttpClient(read_timeout=2.0) as client,
+            AsyncSseConnection(
+                client.execute, request, default_retry=0.01, max_reconnects=0
+            ) as events,
+        ):
+            async for event in events:
+                received.append(event.data)
+                if len(received) == 1:
+                    ack.set()
+                elif len(received) == 2:
+                    break
+        assert received == ["0", "1"]
+    finally:
+        ack.set()
+        worker.join(timeout=2.0)
+        srv.close()

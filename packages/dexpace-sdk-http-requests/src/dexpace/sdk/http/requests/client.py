@@ -58,6 +58,9 @@ from collections.abc import Iterator
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Self
 
+import urllib3.exceptions
+import urllib3.response
+
 import requests
 from dexpace.sdk.core.errors import (
     RequestCancelledError,
@@ -470,38 +473,58 @@ def _protocol_of(raw: requests.Response) -> Protocol:
     return Protocol.HTTP_1_1
 
 
-class _IterContentStream:
-    """Adapter that exposes ``requests.Response.iter_content`` as a stream.
+def _can_use_raw_read1(response: requests.Response) -> bool:
+    """Return whether ``response.raw.read1`` can stream non-chunked reads directly.
 
-    `ResponseBody.from_stream` calls ``read(chunk_size)`` and
-    ``close()`` on its argument. ``requests`` doesn't expose a file-like
-    object that honours chunk-size hints once decoded, but ``iter_content``
-    does — this adapter buffers what the iterator yields and serves it in
-    arbitrarily-sized ``read`` requests.
+    ``requests.Response.iter_content(chunk_size=None)`` delegates non-chunked
+    responses to ``urllib3.HTTPResponse.read(amt=None)``, which blocks until
+    EOF instead of returning bytes as they arrive. Using ``raw.read1`` on
+    non-chunked real urllib3 responses returns each arriving network chunk
+    immediately while still decoding ``Content-Encoding``. Chunked responses
+    and test doubles overriding ``iter_content`` stay on ``iter_content(None)``.
+    """
+    if getattr(response, "_content_consumed", False):
+        return False
+    if "iter_content" in getattr(response, "__dict__", ()):
+        return False
+    raw = response.raw
+    if not isinstance(raw, urllib3.response.BaseHTTPResponse) or getattr(raw, "chunked", False):
+        return False
+    return callable(getattr(raw, "read1", None))
+
+
+class _IterContentStream:
+    """Adapter that exposes a ``requests.Response`` body as an incremental stream.
+
+    `ResponseBody.from_stream` calls ``read(chunk_size)`` and ``close()`` on
+    its argument. Each ``read(size)`` call returns whatever bytes have arrived
+    (up to ``size``) instead of waiting to fill the full ``size`` buffer so
+    streaming protocols such as SSE deliver events as soon as the server sends
+    them.
     """
 
-    __slots__ = ("_buf", "_closed", "_iter", "_response")
+    __slots__ = ("_buf", "_closed", "_exhausted", "_iter", "_response", "_use_read1")
 
     def __init__(self, response: requests.Response) -> None:
         self._response = response
+        self._use_read1 = _can_use_raw_read1(response)
         self._iter: Iterator[bytes] | None = None
         self._buf = bytearray()
+        self._exhausted = False
         self._closed = False
 
     def read(self, size: int = -1) -> bytes:
-        if self._closed:
+        if self._closed or size == 0:
             return b""
-        if self._iter is None:
-            self._iter = self._response.iter_content(chunk_size=_CHUNK_SIZE)
         if size < 0:
-            while (chunk := self._next_chunk()) is not None:
+            while (chunk := self._next_chunk(_CHUNK_SIZE)) is not None:
                 if chunk:
                     self._buf.extend(chunk)
             out = bytes(self._buf)
             self._buf.clear()
             return out
-        while len(self._buf) < size:
-            chunk = self._next_chunk()
+        while not self._buf and not self._exhausted:
+            chunk = self._next_chunk(size)
             if chunk is None:
                 break
             if chunk:
@@ -513,23 +536,42 @@ class _IterContentStream:
         del self._buf[:take]
         return out
 
-    def _next_chunk(self) -> bytes | None:
-        """Pull the next body chunk, mapping read-phase failures to SDK errors.
+    def _next_chunk(self, size: int) -> bytes | None:
+        """Pull one body chunk, mapping read-phase failures to SDK errors.
 
         Returns the chunk, or ``None`` at end of stream. The request is already
-        on the wire, so a read-phase failure is a response-side error: a
-        ``requests`` read timeout becomes ``ServiceResponseTimeoutError`` and
-        any other transport failure mid-body becomes ``ServiceResponseError``.
+        on the wire, so a read-phase failure is a response-side error: read
+        timeouts become ``ServiceResponseTimeoutError`` and any other transport
+        failure mid-body becomes ``ServiceResponseError``.
         """
-        assert self._iter is not None
+        if self._exhausted:
+            return None
+        if self._use_read1:
+            return self._read1_chunk(size)
+        if self._iter is None:
+            self._iter = self._response.iter_content(chunk_size=None)
         try:
             return next(self._iter)
         except StopIteration:
+            self._exhausted = True
             return None
         except requests.Timeout as err:
             raise ServiceResponseTimeoutError("Response body read timed out", error=err) from err
         except requests.RequestException as err:
             raise ServiceResponseError(f"Response body read failed: {err}", error=err) from err
+
+    def _read1_chunk(self, size: int) -> bytes | None:
+        """Perform a single non-blocking-to-fill ``read1`` on urllib3's raw stream."""
+        try:
+            chunk: bytes = self._response.raw.read1(size, decode_content=True)
+        except (urllib3.exceptions.ReadTimeoutError, TimeoutError, requests.Timeout) as err:
+            raise ServiceResponseTimeoutError("Response body read timed out", error=err) from err
+        except (urllib3.exceptions.HTTPError, requests.RequestException, OSError) as err:
+            raise ServiceResponseError(f"Response body read failed: {err}", error=err) from err
+        if not chunk:
+            self._exhausted = True
+            return None
+        return chunk
 
     def close(self) -> None:
         if self._closed:

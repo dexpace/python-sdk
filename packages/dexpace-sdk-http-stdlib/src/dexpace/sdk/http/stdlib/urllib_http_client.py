@@ -411,11 +411,15 @@ class _ReadMappingStream:
         self._closed = False
 
     def read(self, size: int = -1) -> bytes:
-        if self._closed:
+        if self._closed or size == 0:
             return b""
         try:
             if size < 0:
                 return self._response.read()
+            read1 = getattr(self._response, "read1", None)
+            if callable(read1):
+                data: bytes = read1(size)
+                return data
             return self._response.read(size)
         except TimeoutError as err:
             raise ServiceResponseTimeoutError("Response body read timed out", error=err) from err

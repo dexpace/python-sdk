@@ -327,6 +327,11 @@ class _MockServer:
             tracker = _ConnectionTracker()
             self._core.track_response(tracker)
             _write_response(wfile, outcome.response)  # type: ignore[arg-type]
+            if outcome.response.stream and outcome.response.block_after_chunks:
+                _watch_for_close(connection, tracker)
+                with contextlib.suppress(OSError):
+                    connection.shutdown(socket.SHUT_WR)
+                return
             # Half-close: signals EOF to the peer's read (so a response with
             # no Content-Length still frames correctly, purely via RFC 9112
             # §6.3's close-delimited rule) while keeping our own read side
@@ -394,31 +399,45 @@ def _write_response(wfile: socket.SocketIO, spec: ResponseSpec) -> None:
     lines: list[bytes] = [f"HTTP/1.1 {status_token} {reason}".encode("latin-1", "replace")]
     for name, value in spec.headers:
         lines.append(f"{name}: {value}".encode("latin-1", "replace"))
-    body = spec.body if not spec.stream else b"".join(spec.chunks)
     lines.extend((b"", b""))
+    head = b"\r\n".join(lines)
     with contextlib.suppress(OSError):
-        wfile.write(b"\r\n".join(lines) + body)
+        if not spec.stream:
+            wfile.write(head + spec.body)
+            wfile.flush()
+            return
+        wfile.write(head)
         wfile.flush()
+        for idx, chunk in enumerate(spec.chunks):
+            if idx > 0 and spec.chunk_ack is not None and not spec.chunk_ack.wait(timeout=2.0):
+                return
+            wfile.write(chunk)
+            wfile.flush()
 
 
 def _watch_for_close(connection: socket.socket, tracker: _ConnectionTracker) -> None:
-    """Mark the tracker closed only on an *observed* peer close (EOF).
+    """Mark the tracker closed only on an *observed* peer close (EOF or RST).
 
     Crucially, the tracker is NOT marked on the `_CLOSE_WAIT` `recv` timeout:
     if the adapter regressed and never released the connection, the wait must
     expire with the tracker still open so the close-cascade battery tests can
     actually fail. Marking unconditionally would make those assertions
     non-falsifiable — they would pass even against an adapter that leaked the
-    socket. ``socket.timeout`` is an ``OSError``, so the suppress swallows it
-    and the function returns without marking.
+    socket. A TCP reset (``ConnectionResetError`` / ``ConnectionAbortedError``)
+    when the peer closes with unread bytes in its receive buffer *is* an
+    observed close and marks the tracker closed.
     """
-    with contextlib.suppress(OSError):
+    try:
         connection.settimeout(_CLOSE_WAIT)
         while True:
             data = connection.recv(4096)
             if not data:
                 tracker.mark_closed()
                 return
+    except ConnectionError:
+        tracker.mark_closed()
+    except OSError:
+        return
 
 
 # --------------------------------------------------------------------------- #
@@ -599,15 +618,11 @@ class StdlibAsyncHarness(AsyncTransportHarness):
     # a good header on either side of a malformed one (verified empirically)
     # — unlike the urllib/http.client pillar.
     supports_defensive_inbound_headers = True
-    # This transport fully materialises the response body (`_read_body`
-    # reads it to completion) before `execute()` ever returns — there is no
-    # lazy/incremental read surface, so the streaming-dependent facets
-    # (close-cascade timing, cancellation-during-body-read) cannot be
-    # exercised. `asyncio.CancelledError` propagating natively through a
-    # stalled `execute()` call itself IS covered — see
-    # `test_cancelled_task_propagates_natively_and_closes_connection` in
-    # this package's own `test_asyncio_http_client.py`.
-    supports_streaming = False
+    # `AsyncioHttpClient` streams the response body lazily off the underlying
+    # `asyncio.StreamReader` rather than buffering the full body in `execute`,
+    # so close-cascade, cancellation-during-body-read, and incremental SSE
+    # streaming are all certified here.
+    supports_streaming = True
     supports_byo = False
     supports_native_header_rejection = False
     supports_proxy_introspection = False

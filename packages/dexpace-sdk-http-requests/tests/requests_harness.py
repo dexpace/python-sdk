@@ -180,13 +180,18 @@ class _SyntheticRaw:
         source = spec.chunks if spec.stream else ((spec.body,) if spec.body else ())
         self._chunks: deque[bytes] = deque(source)
         self._block_after_chunks = spec.block_after_chunks
+        self._chunk_ack = spec.chunk_ack
         self._released = threading.Event()
         self._closed = False
         self._on_close = on_close
 
     def stream(self, _amt: object = None, decode_content: object = None) -> Iterator[bytes]:
         """Yield the programmed chunks, then optionally block until closed."""
+        emitted = 0
         while self._chunks and not self._closed:
+            if emitted > 0 and self._chunk_ack is not None and not self._chunk_ack.is_set():
+                return
+            emitted += 1
             yield self._chunks.popleft()
         if self._block_after_chunks and not self._closed:
             self._released.wait()
