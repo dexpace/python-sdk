@@ -69,9 +69,10 @@ class PaginationStrategy[T](Protocol):
                 ``payload`` by the caller.
             payload: The decoded response body (typically a ``dict`` or
                 ``list`` from JSON). ``None`` when the body was empty.
-            template_request: The request that produced ``response``; the
-                next page's request is derived from it so auth headers and
-                path survive.
+            template_request: The unstamped request the paginator sent for
+                this page; the next page's request is derived from it so
+                caller-supplied headers, path, method, and body survive
+                without carrying policy-stamped headers forward.
 
         Returns:
             A page whose ``next_request`` is ``None`` when the sequence is
@@ -268,6 +269,22 @@ class PageNumberStrategy[T]:
         return False
 
 
+def _response_base_url(response: HasHeaders, template_request: Request) -> Url:
+    """Return the URL that answered ``response``, falling back to ``template_request.url``.
+
+    A pipeline redirect updates ``response.request.url`` to the final answering
+    URL, against which RFC 8288 / RFC 3986 relative ``Link`` targets must be
+    resolved. Header-only `HasHeaders` stubs without a ``request`` attribute
+    fall back to ``template_request.url``.
+    """
+    answered = getattr(response, "request", None)
+    if answered is not None:
+        url = getattr(answered, "url", None)
+        if isinstance(url, Url):
+            return url
+    return template_request.url
+
+
 @dataclass(frozen=True, slots=True)
 class LinkHeaderStrategy[T]:
     """RFC 5988 ``Link``-header pagination.
@@ -276,8 +293,10 @@ class LinkHeaderStrategy[T]:
     when present, exposes the ``rel="prev"`` target as the page's previous
     request. The next request reuses the template request's method, headers,
     and body, swapping only the URL. A relative target (permitted by
-    RFC 5988) is resolved against the template request's URL, so an API that
-    returns ``</items?page=2>`` rather than an absolute URI still paginates.
+    RFC 5988) is resolved against the answering response's URL
+    (``response.request.url`` when present, falling back to
+    ``template_request.url``), so an API that returns ``</items?page=2>`` or
+    redirects before answering still paginates accurately.
 
     RFC 9110 permits the ``Link`` header to be split across multiple header
     lines (a ``rel="prev"`` line and a ``rel="next"`` line, say); every line
@@ -303,8 +322,9 @@ class LinkHeaderStrategy[T]:
         items: list[T] = _items_at(payload, self.items_field.split("."))
         header = ", ".join(response.headers.values(self.link_header_name))
         targets = _rel_targets(header)
-        next_request = self._request_for(targets.get("next"), template_request)
-        prev_request = self._request_for(targets.get("prev"), template_request)
+        base_url = _response_base_url(response, template_request)
+        next_request = self._request_for(targets.get("next"), template_request, base_url=base_url)
+        prev_request = self._request_for(targets.get("prev"), template_request, base_url=base_url)
         return Page(
             items=items,
             next_request=next_request,
@@ -313,19 +333,28 @@ class LinkHeaderStrategy[T]:
         )
 
     @staticmethod
-    def _request_for(target: str | None, template: Request) -> Request | None:
+    def _request_for(
+        target: str | None,
+        template: Request,
+        *,
+        base_url: Url | None = None,
+    ) -> Request | None:
         """Resolve a link target to a next/prev request, or ``None`` to end.
 
-        A relative or query-only target is resolved against the template URL
-        (so the base path survives a ``<?page=2>`` reference). A malformed or
-        unparseable target ends pagination — it returns ``None`` rather than
-        raising, so one bad ``Link`` value never aborts a walk that has already
-        yielded good pages.
+        A relative or query-only target is resolved against ``base_url`` (the
+        answering response's URL, defaulting to ``template.url`` so the base
+        path survives a ``<?page=2>`` reference). A malformed or unparseable
+        target ends pagination — it returns ``None`` rather than raising, so
+        one bad ``Link`` value never aborts a walk that has already yielded
+        good pages.
 
         Args:
             target: The raw link target URI, or ``None`` when the relation is
                 absent.
-            template: The request to derive method, headers, and body from.
+            template: The unstamped request to derive method, headers, and body
+                from.
+            base_url: The URL against which relative targets are resolved.
+                Defaults to ``template.url``.
 
         Returns:
             The request pointing at ``target``, or ``None`` when the target is
@@ -333,7 +362,8 @@ class LinkHeaderStrategy[T]:
         """
         if target is None:
             return None
-        absolute = urljoin(str(template.url), target)
+        origin_url = template.url if base_url is None else base_url
+        absolute = urljoin(str(origin_url), target)
         try:
             resolved = Url.parse(absolute)
         except ValueError:
