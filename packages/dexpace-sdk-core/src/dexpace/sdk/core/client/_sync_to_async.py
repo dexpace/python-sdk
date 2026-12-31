@@ -14,11 +14,11 @@ so the bridge refuses to fabricate one and fails at construction instead.
 from __future__ import annotations
 
 import asyncio
+from contextvars import Context, copy_context
 from typing import TYPE_CHECKING
 
 from ..http.response.async_response import AsyncResponse
 from ..http.response.async_response_body import AsyncResponseBody
-from ..instrumentation.correlation import bind_to_context
 from .async_http_client import AsyncHttpClient
 
 if TYPE_CHECKING:
@@ -77,19 +77,22 @@ class SyncToAsyncHttpClient(AsyncHttpClient):
             adapted to stream through the executor.
         """
         loop = asyncio.get_running_loop()
-        # Capture the caller's contextvars now, at submission, so the worker
-        # thread observes them rather than a bare pooled-thread context.
-        bound = bind_to_context(lambda: self._client.execute(request))
-        response = await loop.run_in_executor(self._executor, bound)
-        return _to_async_response(response, loop, self._executor)
+        # Capture the caller's contextvars once, at submission, and reuse that
+        # snapshot for execute, every body read and close: pooled worker threads
+        # would otherwise see their own bare context.
+        context = copy_context()
+        response = await loop.run_in_executor(
+            self._executor, context.run, self._client.execute, request
+        )
+        return _to_async_response(response, loop, self._executor, context)
 
 
 def _to_async_response(
-    response: Response, loop: asyncio.AbstractEventLoop, executor: Executor
+    response: Response, loop: asyncio.AbstractEventLoop, executor: Executor, context: Context
 ) -> AsyncResponse:
-    """Adapt a sync ``Response`` to an ``AsyncResponse`` sharing the executor."""
+    """Adapt a sync ``Response`` to an ``AsyncResponse`` sharing executor and context."""
     body = response.body
-    async_body = None if body is None else _ExecutorResponseBody(body, loop, executor)
+    async_body = None if body is None else _ExecutorResponseBody(body, loop, executor, context)
     return AsyncResponse(
         request=response.request,
         protocol=response.protocol,
@@ -113,14 +116,19 @@ class _ExecutorResponseBody(AsyncResponseBody):
     ``iter_bytes`` claims the once-guard, so a second ``aiter_bytes`` raises.
     """
 
-    __slots__ = ("_executor", "_inner", "_loop")
+    __slots__ = ("_context", "_executor", "_inner", "_loop")
 
     def __init__(
-        self, inner: ResponseBody, loop: asyncio.AbstractEventLoop, executor: Executor
+        self,
+        inner: ResponseBody,
+        loop: asyncio.AbstractEventLoop,
+        executor: Executor,
+        context: Context,
     ) -> None:
         self._inner = inner
         self._loop = loop
         self._executor = executor
+        self._context = context
 
     def media_type(self) -> MediaType | None:
         return self._inner.media_type()
@@ -136,14 +144,16 @@ class _ExecutorResponseBody(AsyncResponseBody):
 
     async def _aiter(self, iterator: Iterator[bytes]) -> AsyncIterator[bytes]:
         while True:
-            chunk = await self._loop.run_in_executor(self._executor, _next_chunk, iterator)
+            chunk = await self._loop.run_in_executor(
+                self._executor, self._context.run, _next_chunk, iterator
+            )
             if chunk is _CHUNK_SENTINEL:
                 return
             assert isinstance(chunk, bytes)
             yield chunk
 
     async def close(self) -> None:
-        await self._loop.run_in_executor(self._executor, self._inner.close)
+        await self._loop.run_in_executor(self._executor, self._context.run, self._inner.close)
 
 
 __all__ = ["SyncToAsyncHttpClient"]

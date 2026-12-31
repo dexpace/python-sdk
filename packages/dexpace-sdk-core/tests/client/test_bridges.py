@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 
 import pytest
 
@@ -154,6 +155,61 @@ class TestSyncToAsyncExecute:
         finally:
             set_trace_id(None)
             del token
+
+
+_TENANT: contextvars.ContextVar[str | None] = contextvars.ContextVar("tenant", default=None)
+
+
+class _LazyTenantBody(ResponseBody):
+    """Body that reports the tenant context it sees when read and closed."""
+
+    def __init__(self) -> None:
+        self.seen_read: str | None = None
+        self.seen_close: str | None = None
+
+    def media_type(self) -> None:
+        return None
+
+    def content_length(self) -> int:
+        return -1
+
+    def iter_bytes(self, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+        self.seen_read = _TENANT.get()
+        yield b"x"
+
+    def close(self) -> None:
+        self.seen_close = _TENANT.get()
+
+
+class _TenantSyncClient(HttpClient):
+    def __init__(self, body: _LazyTenantBody) -> None:
+        self.body = body
+        self.seen_execute: str | None = None
+
+    def execute(self, request: Request) -> Response:
+        self.seen_execute = _TENANT.get()
+        return _sync_response(request, self.body)
+
+
+class TestSyncToAsyncBodyContext:
+    @pytest.mark.req("ASYNC-10", "SEAM-24")
+    async def test_contextvars_visible_during_body_read_and_close(self) -> None:
+        body = _LazyTenantBody()
+        client = _TenantSyncClient(body)
+        token = _TENANT.set("A")
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                bridge = SyncToAsyncHttpClient(client, executor=pool)
+                response = await bridge.execute(_get())
+                assert response.body is not None
+                chunks = [chunk async for chunk in response.body.aiter_bytes()]
+                assert chunks == [b"x"]
+                await response.body.close()
+        finally:
+            _TENANT.reset(token)
+        assert client.seen_execute == "A"
+        assert body.seen_read == "A"
+        assert body.seen_close == "A"
 
 
 # --------------------------------------------------------------------------- #
