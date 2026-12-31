@@ -435,3 +435,64 @@ class TestParsedQueryPreservation:
             items = [item async for item in paginator]
         assert items == [1, 2, 3]
         assert transport.wire_urls == [base, f"{base}&cursor=c2", f"{base}&cursor=c3"]
+
+    def test_parsed_query_encodes_spaces_while_keeping_plus_and_escapes(self) -> None:
+        raw_url = "https://api.example.com/s?q=hello world&a+b=c+d&enc=x%2By&low=%2f"
+        parsed = Url.parse(raw_url)
+        expected = "https://api.example.com/s?q=hello%20world&a+b=c+d&enc=x%2By&low=%2f"
+        assert str(parsed) == expected
+        assert parsed.wire_form() == expected
+        assert parsed.query.get("q") == "hello world"
+        assert parsed.query.get("a+b") == "c+d"
+        assert parsed.query.get("enc") == "x+y"
+        assert parsed.query.get("low") == "/"
+
+    def test_parsed_query_encodes_non_ascii_utf8(self) -> None:
+        parsed = Url.parse("https://api.example.com/s?q=café&plus=a+b")
+        assert str(parsed) == "https://api.example.com/s?q=caf%C3%A9&plus=a+b"
+        assert parsed.wire_form() == "https://api.example.com/s?q=caf%C3%A9&plus=a+b"
+        assert parsed.query.get("q") == "café"
+        assert parsed.query.get("plus") == "a+b"
+
+    def test_parsed_query_encodes_hash_without_truncating_url_fragment(self) -> None:
+        query = QueryParams.parse("a=1#frag")
+        assert query.encode() == "a=1%23frag"
+        assert query.get("a") == "1#frag"
+        url = Url(
+            scheme="https",
+            host="api.example.com",
+            path="/s",
+            query=query,
+            fragment="real",
+        )
+        assert str(url) == "https://api.example.com/s?a=1%23frag#real"
+        assert url.wire_form() == "https://api.example.com/s?a=1%23frag#real"
+
+    def test_parsed_query_encodes_nul_and_crlf_preventing_smuggling(self) -> None:
+        nul_query = QueryParams.parse("a=1\x00b&k=v+1")
+        assert nul_query.encode() == "a=1%00b&k=v+1"
+        assert "\x00" not in nul_query.encode()
+
+        crlf_query = QueryParams.parse("a=1 HTTP/1.1\r\nX-Evil: 1")
+        encoded = crlf_query.encode()
+        assert encoded == "a=1%20HTTP/1.1%0D%0AX-Evil:%201"
+        assert "\r" not in encoded
+        assert "\n" not in encoded
+        assert " " not in encoded
+        url = Url(scheme="https", host="api.example.com", path="/s", query=crlf_query)
+        assert str(url) == "https://api.example.com/s?a=1%20HTTP/1.1%0D%0AX-Evil:%201"
+        assert url.wire_form() == "https://api.example.com/s?a=1%20HTTP/1.1%0D%0AX-Evil:%201"
+
+    def test_parsed_query_encodes_bare_percent_and_preserves_valid_escapes(self) -> None:
+        query = QueryParams.parse("a=100%25&b=100%&c=%2&d=%GG&e=%%20&f=%2B&g=a+b")
+        assert query.encode() == "a=100%25&b=100%25&c=%252&d=%25GG&e=%25%20&f=%2B&g=a+b"
+        assert query.get("a") == "100%"
+        assert query.get("b") == "100%"
+        assert query.get("f") == "+"
+        assert query.get("g") == "a+b"
+
+    def test_parsed_query_encodes_unsafe_delimiters_and_controls(self) -> None:
+        query = QueryParams.parse('a=<>"{\\}|^`\x7f&filter[status]=open&flag&sas=a+b%2Fc%3D')
+        assert query.encode() == (
+            "a=%3C%3E%22%7B%5C%7D%7C%5E%60%7F&filter[status]=open&flag&sas=a+b%2Fc%3D"
+        )
