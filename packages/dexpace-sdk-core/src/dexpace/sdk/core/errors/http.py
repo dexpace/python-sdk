@@ -186,6 +186,9 @@ class HttpResponseError(SdkError, Generic[ModelT]):  # noqa: UP046
         if max_bytes < 0:
             raise ValueError(f"max_bytes must be non-negative, got {max_bytes}")
         if self._captured_body is None:
+            body = self.response.body if self.response is not None else None
+            if isinstance(body, AsyncResponseBody):
+                return b""
             self._captured_body = self._capture_body(max_bytes)
         return bytes(memoryview(self._captured_body)[:max_bytes])
 

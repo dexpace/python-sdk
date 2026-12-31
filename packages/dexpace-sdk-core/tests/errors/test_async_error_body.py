@@ -5,13 +5,19 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Iterator, Sequence
 
 import pytest
 
 from dexpace.sdk.core.client.async_http_client import AsyncHttpClient
 from dexpace.sdk.core.client.http_client import HttpClient
-from dexpace.sdk.core.codegen import AsyncServiceCore, ServiceCore, StatusErrorMap
+from dexpace.sdk.core.codegen import (
+    AsyncDecodeSuccess,
+    AsyncServiceCore,
+    ServiceCore,
+    StatusErrorMap,
+)
 from dexpace.sdk.core.errors import (
     ERROR_BODY_MAX_BYTES,
     HttpResponseError,
@@ -30,6 +36,8 @@ from dexpace.sdk.core.http.response import (
 )
 from dexpace.sdk.core.http.sse import AsyncSseConnection, SseConnection
 from dexpace.sdk.core.pipeline import AsyncPipeline, Pipeline
+from dexpace.sdk.core.pipeline._async_recovery import afrom_status
+from dexpace.sdk.core.pipeline._outcome import Failure
 
 
 class _TrackingBody(ResponseBody):
@@ -278,3 +286,142 @@ async def test_sse_connection_preserves_error_body_and_closes_response(mode: str
 
     assert excinfo.value.read_body() == payload
     assert closed
+
+
+# --------------------------------------------------------------------------- #
+# Regression tests: cache poisoning, already-consumed bodies, cancellation    #
+# --------------------------------------------------------------------------- #
+
+
+class _BlockingAsyncBody(AsyncResponseBody):
+    """Async response body that pauses mid-stream so a task can be cancelled."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.closed = False
+
+    def media_type(self) -> MediaType | None:
+        return MediaType.parse("application/json")
+
+    def content_length(self) -> int:
+        return -1
+
+    async def aiter_bytes(self, chunk_size: int = 64 * 1024) -> AsyncIterator[bytes]:
+        yield b'{"partial":'
+        self.started.set()
+        await asyncio.Event().wait()
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_read_body_before_aread_body_does_not_poison_cache() -> None:
+    payload = b'{"code": "bad_request"}'
+    err = HttpResponseError(
+        response=_async_resp(Status.BAD_REQUEST, body=AsyncResponseBody.from_bytes(payload))
+    )
+
+    assert err.read_body() == b""
+    assert await err.aread_body() == payload
+    assert err.read_body() == payload
+    assert err.read_body(8) == payload[:8]
+    assert await err.aread_body() == payload
+
+
+async def test_already_consumed_real_bodies_return_empty_in_read_and_aread_body() -> None:
+    sync_body = ResponseBody.from_bytes(b"hello")
+    assert sync_body.bytes() == b"hello"
+    sync_resp = Response(
+        request=_req(),
+        protocol=Protocol.HTTP_1_1,
+        status=Status.BAD_REQUEST,
+        body=sync_body,
+    )
+    assert HttpResponseError(response=sync_resp).read_body() == b""
+
+    async_body = AsyncResponseBody.from_bytes(b"hello")
+    assert await async_body.bytes() == b"hello"
+    async_err = HttpResponseError(response=_async_resp(Status.BAD_REQUEST, body=async_body))
+    assert await async_err.aread_body() == b""
+    assert async_err.read_body() == b""
+
+
+async def test_already_consumed_real_body_in_async_decode_and_sse() -> None:
+    decode_body = AsyncResponseBody.from_bytes(b"hello")
+    assert await decode_body.bytes() == b"hello"
+    handler = AsyncDecodeSuccess(StatusErrorMap())
+    with pytest.raises(HttpResponseError) as decode_exc:
+        await handler(_async_resp(Status.BAD_REQUEST, body=decode_body), dict)
+    assert decode_exc.value.status is Status.BAD_REQUEST
+    assert decode_exc.value.read_body() == b""
+
+    sse_body = AsyncResponseBody.from_bytes(b"hello")
+    assert await sse_body.bytes() == b"hello"
+
+    class _PreConsumedSseTransport(AsyncHttpClient):
+        async def execute(self, request: Request) -> AsyncResponse:
+            return AsyncResponse(
+                request=request,
+                protocol=Protocol.HTTP_1_1,
+                status=Status.UNAUTHORIZED,
+                headers=Headers([("Content-Type", "application/json")]),
+                body=sse_body,
+            )
+
+    async with (
+        AsyncPipeline(_PreConsumedSseTransport()) as pipeline,
+        AsyncSseConnection(pipeline, _req(), max_reconnects=0) as conn,
+    ):
+        with pytest.raises(HttpResponseError) as sse_exc:
+            _ = [event async for event in conn]
+    assert sse_exc.value.status is Status.UNAUTHORIZED
+    assert sse_exc.value.read_body() == b""
+
+
+async def test_cancellation_during_aread_body_and_async_decode_closes_response() -> None:
+    direct_body = _BlockingAsyncBody()
+    err = HttpResponseError(response=_async_resp(Status.INTERNAL_SERVER_ERROR, body=direct_body))
+    direct_task = asyncio.create_task(err.aread_body())
+    await direct_body.started.wait()
+    direct_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await direct_task
+    assert direct_body.closed
+
+    decode_body = _BlockingAsyncBody()
+    handler = AsyncDecodeSuccess(StatusErrorMap())
+    decode_task = asyncio.create_task(
+        handler(_async_resp(Status.INTERNAL_SERVER_ERROR, body=decode_body), dict)
+    )
+    await decode_body.started.wait()
+    decode_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await decode_task
+    assert decode_body.closed
+
+
+async def test_aread_body_delegates_to_sync_response_body() -> None:
+    payload = b'{"error": "from_sync"}'
+    body = _TrackingBody(payload)
+    sync_resp = Response(
+        request=_req(),
+        protocol=Protocol.HTTP_1_1,
+        status=Status.BAD_REQUEST,
+        body=body,
+    )
+    err = HttpResponseError(response=sync_resp)
+    assert await err.aread_body() == payload
+    assert err.read_body() == payload
+    assert body.closed
+
+
+async def test_afrom_status_populates_captured_body_and_keeps_response_repeatable() -> None:
+    response = _async_resp(Status.BAD_REQUEST, body=AsyncResponseBody.from_bytes(b"bad req"))
+    outcome = await afrom_status(response)
+    assert isinstance(outcome, Failure)
+    assert isinstance(outcome.error, HttpResponseError)
+    assert outcome.error.read_body() == b"bad req"
+    assert await outcome.error.aread_body() == b"bad req"
+    assert isinstance(outcome.error.response, AsyncResponse)
+    assert outcome.error.response.body is not None
+    assert await outcome.error.response.body.bytes() == b"bad req"
