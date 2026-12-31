@@ -141,6 +141,14 @@ Changed).
   `asyncio_http_client`). Both now raise a `ServiceResponseError` worded
   `Invalid status code: …` for a status outside 100–599, matching the other
   adapters.
+- **Per-call bearer token options cache isolation** (`http.auth.policies`,
+  `http.auth.token_cache`). `BearerTokenPolicy` and `AsyncBearerTokenPolicy`
+  now bypass the shared `(scopes, audience)` `TokenCache` (and single-flight
+  coordinator) whenever a call supplies per-request `tenant_id`, `claims`, or
+  `auth_flows` options, acquiring and validating a fresh option-scoped token
+  directly from the credential without reading from, writing to, or evicting
+  the cached default token. Previously, once any token was cached, later calls
+  with a different `tenant_id` or step-up `claims` silently reused it.
 
 ### Verified
 

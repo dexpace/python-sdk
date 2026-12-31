@@ -10,12 +10,13 @@ import threading
 import time
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from typing import cast
 
 import pytest
 
 from dexpace.sdk.core.client.async_http_client import AsyncHttpClient
 from dexpace.sdk.core.client.http_client import HttpClient
-from dexpace.sdk.core.errors import ServiceRequestError
+from dexpace.sdk.core.errors import ClientAuthenticationError, ServiceRequestError
 from dexpace.sdk.core.http.auth import (
     AccessTokenInfo,
     AsyncBearerTokenPolicy,
@@ -28,6 +29,7 @@ from dexpace.sdk.core.http.auth import (
     InMemoryTokenCache,
     KeyCredential,
     KeyCredentialPolicy,
+    TokenRequestOptions,
 )
 from dexpace.sdk.core.http.common import Protocol, Url
 from dexpace.sdk.core.http.context import DispatchContext
@@ -1413,3 +1415,734 @@ def test_bearer_style_access_token_uses_value_equality() -> None:
     a = AccessTokenInfo(token="t", expires_on=100, token_type="Bearer")
     b = AccessTokenInfo(token="t", expires_on=100, token_type="Bearer")
     assert a == b
+
+
+# --------------------------------------------------------------------------- #
+# Per-call token options (tenant_id / claims / auth_flows) bypass shared cache #
+# --------------------------------------------------------------------------- #
+
+
+def _format_option_token(options: TokenRequestOptions | None, call_index: int) -> str:
+    if options is None:
+        return f"default-{call_index}"
+    parts = [f"{key}={value!r}" for key, value in sorted(options.items())]
+    return f"{','.join(parts)}#{call_index}"
+
+
+class _OptionsAwareCredential:
+    """Sync credential that embeds forwarded options into each token."""
+
+    def __init__(self, *, clock: FakeClock | None = None, expires_in: int = 3600) -> None:
+        self.seen_options: list[TokenRequestOptions | None] = []
+        self._clock = clock
+        self._expires_in = expires_in
+
+    def get_token_info(
+        self,
+        *scopes: str,
+        options: TokenRequestOptions | None = None,
+    ) -> AccessTokenInfo:
+        del scopes
+        self.seen_options.append(options)
+        now = self._clock.now() if self._clock is not None else time.time()
+        return AccessTokenInfo(
+            token=_format_option_token(options, len(self.seen_options)),
+            expires_on=int(now) + self._expires_in,
+        )
+
+    def close(self) -> None:
+        return None
+
+
+class _OptionsAwareAsyncCredential:
+    """Async twin of ``_OptionsAwareCredential``."""
+
+    def __init__(self, *, clock: _AsyncTestClock | None = None, expires_in: int = 3600) -> None:
+        self.seen_options: list[TokenRequestOptions | None] = []
+        self._clock = clock
+        self._expires_in = expires_in
+
+    async def get_token_info(
+        self,
+        *scopes: str,
+        options: TokenRequestOptions | None = None,
+    ) -> AccessTokenInfo:
+        del scopes
+        self.seen_options.append(options)
+        now = self._clock.now() if self._clock is not None else time.time()
+        return AccessTokenInfo(
+            token=_format_option_token(options, len(self.seen_options)),
+            expires_on=int(now) + self._expires_in,
+        )
+
+    async def close(self) -> None:
+        return None
+
+
+class _AsyncTestClock:
+    """Deterministic ``AsyncClock`` for pinning async refresh zones in tests."""
+
+    __slots__ = ("_now",)
+
+    def __init__(self, start: float = 1_000.0) -> None:
+        self._now = start
+
+    def now(self) -> float:
+        return self._now
+
+    def monotonic(self) -> float:
+        return self._now
+
+    async def sleep(self, duration: float) -> None:
+        if duration > 0:
+            self._now += duration
+
+    def advance(self, duration: float) -> None:
+        self._now += duration
+
+
+class _BadOptionTokenCredential:
+    """Sync credential that returns a good default token but a bad option token."""
+
+    def __init__(self, *, clock: FakeClock, mode: str) -> None:
+        self._clock = clock
+        self._mode = mode
+
+    def get_token_info(
+        self,
+        *scopes: str,
+        options: TokenRequestOptions | None = None,
+    ) -> AccessTokenInfo:
+        del scopes
+        now = int(self._clock.now())
+        if options is None:
+            return AccessTokenInfo(token="default-good", expires_on=now + 3600)
+        if self._mode == "none":
+            return cast("AccessTokenInfo", None)
+        return AccessTokenInfo(token="already-expired", expires_on=now)
+
+    def close(self) -> None:
+        return None
+
+
+class _BadOptionTokenAsyncCredential:
+    """Async twin of ``_BadOptionTokenCredential``."""
+
+    def __init__(self, *, clock: _AsyncTestClock, mode: str) -> None:
+        self._clock = clock
+        self._mode = mode
+
+    async def get_token_info(
+        self,
+        *scopes: str,
+        options: TokenRequestOptions | None = None,
+    ) -> AccessTokenInfo:
+        del scopes
+        now = int(self._clock.now())
+        if options is None:
+            return AccessTokenInfo(token="default-good", expires_on=now + 3600)
+        if self._mode == "none":
+            return cast("AccessTokenInfo", None)
+        return AccessTokenInfo(token="already-expired", expires_on=now)
+
+    async def close(self) -> None:
+        return None
+
+
+def test_bearer_per_call_tenant_id_is_isolated_across_calls() -> None:
+    """Per-call ``tenant_id`` never reuses another tenant's token or populates cache."""
+    client = _CapturingClient()
+    cred = _OptionsAwareCredential()
+    cache = InMemoryTokenCache()
+    policy = BearerTokenPolicy(cred, "scope-a", cache=cache)
+
+    with Pipeline(client, policies=[policy]) as p:
+        p.run(_request(), DispatchContext.noop(), tenant_id="tenant-A")
+        p.run(_request(), DispatchContext.noop(), tenant_id="tenant-B")
+        p.run(_request(), DispatchContext.noop(), tenant_id="tenant-A")
+
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer tenant_id='tenant-A'#1",
+        "Bearer tenant_id='tenant-B'#2",
+        "Bearer tenant_id='tenant-A'#3",
+    ]
+    assert cred.seen_options == [
+        {"tenant_id": "tenant-A"},
+        {"tenant_id": "tenant-B"},
+        {"tenant_id": "tenant-A"},
+    ]
+    assert cache.get(("scope-a",)) is None
+
+
+async def test_async_bearer_per_call_tenant_id_is_isolated_across_calls() -> None:
+    """Async twin: per-call ``tenant_id`` is isolated and does not populate cache."""
+    client = _CapturingAsyncClient()
+    cred = _OptionsAwareAsyncCredential()
+    cache = InMemoryTokenCache()
+    policy = AsyncBearerTokenPolicy(cred, "scope-a", cache=cache)
+
+    async with AsyncPipeline(client, policies=[policy]) as p:
+        await p.run(_request(), DispatchContext.noop(), tenant_id="tenant-A")
+        await p.run(_request(), DispatchContext.noop(), tenant_id="tenant-B")
+        await p.run(_request(), DispatchContext.noop(), tenant_id="tenant-A")
+
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer tenant_id='tenant-A'#1",
+        "Bearer tenant_id='tenant-B'#2",
+        "Bearer tenant_id='tenant-A'#3",
+    ]
+    assert cred.seen_options == [
+        {"tenant_id": "tenant-A"},
+        {"tenant_id": "tenant-B"},
+        {"tenant_id": "tenant-A"},
+    ]
+    assert cache.get(("scope-a",)) is None
+
+
+def test_bearer_per_call_options_bypass_populated_default_cache() -> None:
+    """Option-scoped calls bypass a warm default cache while leaving it intact."""
+    client = _CapturingClient()
+    cred = _OptionsAwareCredential()
+    cache = InMemoryTokenCache()
+    policy = BearerTokenPolicy(cred, "scope-a", cache=cache)
+    claims = '{"id_token":{"acrs":{"essential":true}}}'
+    auth_flows: list[dict[str, object]] = [{"type": "cae"}]
+
+    with Pipeline(client, policies=[policy]) as p:
+        p.run(_request(), DispatchContext.noop())
+        p.run(_request(), DispatchContext.noop(), tenant_id="tenant-B")
+        p.run(_request(), DispatchContext.noop(), claims=claims)
+        p.run(_request(), DispatchContext.noop(), auth_flows=auth_flows)
+        p.run(_request(), DispatchContext.noop())
+
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer default-1",
+        "Bearer tenant_id='tenant-B'#2",
+        f"Bearer claims={claims!r}#3",
+        f"Bearer auth_flows={auth_flows!r}#4",
+        "Bearer default-1",
+    ]
+    assert len(cred.seen_options) == 4
+    cached = cache.get(("scope-a",))
+    assert cached is not None and cached.token == "default-1"
+
+
+async def test_async_bearer_per_call_options_bypass_populated_default_cache() -> None:
+    """Async twin: option-scoped calls bypass a warm default cache without polluting it."""
+    client = _CapturingAsyncClient()
+    cred = _OptionsAwareAsyncCredential()
+    cache = InMemoryTokenCache()
+    policy = AsyncBearerTokenPolicy(cred, "scope-a", cache=cache)
+    claims = '{"id_token":{"acrs":{"essential":true}}}'
+    auth_flows: list[dict[str, object]] = [{"type": "cae"}]
+
+    async with AsyncPipeline(client, policies=[policy]) as p:
+        await p.run(_request(), DispatchContext.noop())
+        await p.run(_request(), DispatchContext.noop(), tenant_id="tenant-B")
+        await p.run(_request(), DispatchContext.noop(), claims=claims)
+        await p.run(_request(), DispatchContext.noop(), auth_flows=auth_flows)
+        await p.run(_request(), DispatchContext.noop())
+
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer default-1",
+        "Bearer tenant_id='tenant-B'#2",
+        f"Bearer claims={claims!r}#3",
+        f"Bearer auth_flows={auth_flows!r}#4",
+        "Bearer default-1",
+    ]
+    assert len(cred.seen_options) == 4
+    cached = cache.get(("scope-a",))
+    assert cached is not None and cached.token == "default-1"
+
+
+def test_bearer_option_scoped_call_first_does_not_leak_to_default_call() -> None:
+    """An initial option-scoped call must not leak its token into a later default call."""
+    client = _CapturingClient()
+    cred = _OptionsAwareCredential()
+    cache = InMemoryTokenCache()
+    policy = BearerTokenPolicy(cred, "scope-a", cache=cache)
+
+    with Pipeline(client, policies=[policy]) as p:
+        p.run(_request(), DispatchContext.noop(), tenant_id="tenant-A")
+        assert cache.get(("scope-a",)) is None
+        p.run(_request(), DispatchContext.noop())
+        p.run(_request(), DispatchContext.noop())
+
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer tenant_id='tenant-A'#1",
+        "Bearer default-2",
+        "Bearer default-2",
+    ]
+    assert cred.seen_options == [{"tenant_id": "tenant-A"}, None]
+
+
+async def test_async_bearer_option_scoped_call_first_does_not_leak_to_default_call() -> None:
+    """Async twin: initial option-scoped call does not leak into later default call."""
+    client = _CapturingAsyncClient()
+    cred = _OptionsAwareAsyncCredential()
+    cache = InMemoryTokenCache()
+    policy = AsyncBearerTokenPolicy(cred, "scope-a", cache=cache)
+
+    async with AsyncPipeline(client, policies=[policy]) as p:
+        await p.run(_request(), DispatchContext.noop(), tenant_id="tenant-A")
+        assert cache.get(("scope-a",)) is None
+        await p.run(_request(), DispatchContext.noop())
+        await p.run(_request(), DispatchContext.noop())
+
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer tenant_id='tenant-A'#1",
+        "Bearer default-2",
+        "Bearer default-2",
+    ]
+    assert cred.seen_options == [{"tenant_id": "tenant-A"}, None]
+
+
+async def test_async_bearer_option_scoped_call_bypasses_soft_zone_default_token() -> None:
+    """An option-scoped call neither hits a soft-zone default token nor poisons it."""
+    clock = _AsyncTestClock(start=1_000.0)
+    client = _CapturingAsyncClient()
+    cred = _OptionsAwareAsyncCredential(clock=clock, expires_in=3600)
+    cache = InMemoryTokenCache()
+    policy = AsyncBearerTokenPolicy(cred, "scope-a", cache=cache, clock=clock)
+
+    async with AsyncPipeline(client, policies=[policy]) as p:
+        await p.run(_request(), DispatchContext.noop())
+        # Move into the 30-second soft-refresh window of the default token.
+        clock.advance(3_580.0)
+        await p.run(_request(), DispatchContext.noop(), tenant_id="tenant-B")
+        await asyncio.sleep(0)
+
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer default-1",
+        "Bearer tenant_id='tenant-B'#2",
+    ]
+    cached = cache.get(("scope-a",))
+    assert cached is not None and cached.token == "default-1"
+
+
+@pytest.mark.parametrize("mode", ["none", "expired"])
+def test_bearer_option_scoped_call_validates_fetched_token(mode: str) -> None:
+    """Invalid or expired tokens from option-scoped calls raise ClientAuthenticationError."""
+    clock = FakeClock(start=1_000.0)
+    client = _CapturingClient()
+    cred = _BadOptionTokenCredential(clock=clock, mode=mode)
+    cache = InMemoryTokenCache()
+    policy = BearerTokenPolicy(cred, "scope-a", cache=cache, clock=clock)
+
+    with Pipeline(client, policies=[policy]) as p:
+        p.run(_request(), DispatchContext.noop())
+        with pytest.raises(ClientAuthenticationError):
+            p.run(_request(), DispatchContext.noop(), tenant_id="tenant-A")
+
+    assert len(client.calls) == 1
+    cached = cache.get(("scope-a",))
+    assert cached is not None and cached.token == "default-good"
+
+
+@pytest.mark.parametrize("mode", ["none", "expired"])
+async def test_async_bearer_option_scoped_call_validates_fetched_token(mode: str) -> None:
+    """Async twin: invalid or expired option-scoped tokens raise ClientAuthenticationError."""
+    clock = _AsyncTestClock(start=1_000.0)
+    client = _CapturingAsyncClient()
+    cred = _BadOptionTokenAsyncCredential(clock=clock, mode=mode)
+    cache = InMemoryTokenCache()
+    policy = AsyncBearerTokenPolicy(cred, "scope-a", cache=cache, clock=clock)
+
+    async with AsyncPipeline(client, policies=[policy]) as p:
+        await p.run(_request(), DispatchContext.noop())
+        with pytest.raises(ClientAuthenticationError):
+            await p.run(_request(), DispatchContext.noop(), claims="step-up")
+
+    assert len(client.calls) == 1
+    cached = cache.get(("scope-a",))
+    assert cached is not None and cached.token == "default-good"
+
+
+@pytest.mark.parametrize("same_token_string", [False, True])
+def test_bearer_401_on_option_scoped_call_does_not_evict_default_cache(
+    same_token_string: bool,
+) -> None:
+    """A 401 on an option-scoped call must not evict the default cached token."""
+    client = _ScriptedClient(
+        [
+            (Status.OK, None),
+            (Status.UNAUTHORIZED, 'Bearer realm="api"'),
+            (Status.OK, None),
+        ]
+    )
+
+    class _Cred:
+        def __init__(self) -> None:
+            self.seen_options: list[TokenRequestOptions | None] = []
+
+        def get_token_info(
+            self,
+            *scopes: str,
+            options: TokenRequestOptions | None = None,
+        ) -> AccessTokenInfo:
+            del scopes
+            self.seen_options.append(options)
+            tok = "shared-tok" if (options is None or same_token_string) else "tenant-B-tok"
+            return AccessTokenInfo(token=tok, expires_on=int(time.time()) + 3600)
+
+        def close(self) -> None:
+            return None
+
+    cred = _Cred()
+    cache = InMemoryTokenCache()
+    policy = BearerTokenPolicy(cred, "scope-a", cache=cache)
+
+    with Pipeline(client, policies=[policy]) as p:
+        p.run(_request(), DispatchContext.noop())
+        cached_before = cache.get(("scope-a",))
+        resp = p.run(_request(), DispatchContext.noop(), tenant_id="tenant-B")
+        cached_after_401 = cache.get(("scope-a",))
+        p.run(_request(), DispatchContext.noop())
+
+    assert resp.status is Status.UNAUTHORIZED
+    assert cached_before is not None and cached_after_401 == cached_before
+    assert cred.seen_options == [None, {"tenant_id": "tenant-B"}]
+    expected_second = "Bearer shared-tok" if same_token_string else "Bearer tenant-B-tok"
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer shared-tok",
+        expected_second,
+        "Bearer shared-tok",
+    ]
+
+
+@pytest.mark.parametrize("same_token_string", [False, True])
+async def test_async_bearer_401_on_option_scoped_call_does_not_evict_default_cache(
+    same_token_string: bool,
+) -> None:
+    """Async twin: a 401 on an option-scoped call leaves the default cached token intact."""
+    client = _ScriptedAsyncClient(
+        [
+            (Status.OK, None, None),
+            (Status.UNAUTHORIZED, "WWW-Authenticate", 'Bearer realm="api"'),
+            (Status.OK, None, None),
+        ]
+    )
+
+    class _AsyncCred:
+        def __init__(self) -> None:
+            self.seen_options: list[TokenRequestOptions | None] = []
+
+        async def get_token_info(
+            self,
+            *scopes: str,
+            options: TokenRequestOptions | None = None,
+        ) -> AccessTokenInfo:
+            del scopes
+            self.seen_options.append(options)
+            tok = "shared-tok" if (options is None or same_token_string) else "tenant-B-tok"
+            return AccessTokenInfo(token=tok, expires_on=int(time.time()) + 3600)
+
+        async def close(self) -> None:
+            return None
+
+    cred = _AsyncCred()
+    cache = InMemoryTokenCache()
+    policy = AsyncBearerTokenPolicy(cred, "scope-a", cache=cache)
+
+    async with AsyncPipeline(client, policies=[policy]) as p:
+        await p.run(_request(), DispatchContext.noop())
+        cached_before = cache.get(("scope-a",))
+        resp = await p.run(_request(), DispatchContext.noop(), tenant_id="tenant-B")
+        cached_after_401 = cache.get(("scope-a",))
+        await p.run(_request(), DispatchContext.noop())
+
+    assert resp.status is Status.UNAUTHORIZED
+    assert cached_before is not None and cached_after_401 == cached_before
+    assert cred.seen_options == [None, {"tenant_id": "tenant-B"}]
+    expected_second = "Bearer shared-tok" if same_token_string else "Bearer tenant-B-tok"
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer shared-tok",
+        expected_second,
+        "Bearer shared-tok",
+    ]
+
+
+def test_bearer_on_challenge_replay_preserves_per_call_options_and_default_cache() -> None:
+    """An on_challenge replay for an option-scoped call re-fetches uncached with options."""
+    client = _ScriptedClient(
+        [
+            (Status.OK, None),
+            (Status.UNAUTHORIZED, 'Bearer realm="api"'),
+            (Status.OK, None),
+            (Status.OK, None),
+        ]
+    )
+    cred = _OptionsAwareCredential()
+    cache = InMemoryTokenCache()
+    policy = _AlwaysRetry(cred, "scope-a", cache=cache)
+
+    with Pipeline(client, policies=[policy]) as p:
+        p.run(_request(), DispatchContext.noop())
+        resp = p.run(_request(), DispatchContext.noop(), claims="step-up")
+        p.run(_request(), DispatchContext.noop())
+
+    assert resp.status is Status.OK
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer default-1",
+        "Bearer claims='step-up'#2",
+        "Bearer claims='step-up'#3",
+        "Bearer default-1",
+    ]
+    assert cred.seen_options == [None, {"claims": "step-up"}, {"claims": "step-up"}]
+    cached = cache.get(("scope-a",))
+    assert cached is not None and cached.token == "default-1"
+
+
+async def test_async_bearer_on_challenge_replay_preserves_per_call_options_and_default_cache() -> (
+    None
+):
+    """Async twin: on_challenge replay for an option-scoped call keeps default cache intact."""
+    client = _ScriptedAsyncClient(
+        [
+            (Status.OK, None, None),
+            (Status.UNAUTHORIZED, "WWW-Authenticate", 'Bearer realm="api"'),
+            (Status.OK, None, None),
+            (Status.OK, None, None),
+        ]
+    )
+    cred = _OptionsAwareAsyncCredential()
+    cache = InMemoryTokenCache()
+    policy = _AsyncAlwaysRetry(cred, "scope-a", cache=cache)
+
+    async with AsyncPipeline(client, policies=[policy]) as p:
+        await p.run(_request(), DispatchContext.noop())
+        resp = await p.run(_request(), DispatchContext.noop(), claims="step-up")
+        await p.run(_request(), DispatchContext.noop())
+
+    assert resp.status is Status.OK
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer default-1",
+        "Bearer claims='step-up'#2",
+        "Bearer claims='step-up'#3",
+        "Bearer default-1",
+    ]
+    assert cred.seen_options == [None, {"claims": "step-up"}, {"claims": "step-up"}]
+    cached = cache.get(("scope-a",))
+    assert cached is not None and cached.token == "default-1"
+
+
+def test_bearer_unrelated_call_options_keep_default_cache() -> None:
+    """Non-token call options like ``enforce_https=False`` still use the default cache."""
+    client = _CapturingClient()
+    cred = _OptionsAwareCredential()
+    policy = BearerTokenPolicy(cred, "scope-a")
+
+    with Pipeline(client, policies=[policy]) as p:
+        p.run(_request("http://insecure.example.com/"), DispatchContext.noop(), enforce_https=False)
+        p.run(_request("http://insecure.example.com/"), DispatchContext.noop(), enforce_https=False)
+
+    assert len(cred.seen_options) == 1
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer default-1",
+        "Bearer default-1",
+    ]
+
+
+async def test_async_bearer_unrelated_call_options_keep_default_cache() -> None:
+    """Async twin: non-token call options still use the default cache."""
+    client = _CapturingAsyncClient()
+    cred = _OptionsAwareAsyncCredential()
+    policy = AsyncBearerTokenPolicy(cred, "scope-a")
+
+    async with AsyncPipeline(client, policies=[policy]) as p:
+        await p.run(
+            _request("http://insecure.example.com/"), DispatchContext.noop(), enforce_https=False
+        )
+        await p.run(
+            _request("http://insecure.example.com/"), DispatchContext.noop(), enforce_https=False
+        )
+
+    assert len(cred.seen_options) == 1
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer default-1",
+        "Bearer default-1",
+    ]
+
+
+def test_bearer_explicit_none_token_options_preserve_caching_and_401_eviction() -> None:
+    """Explicit ``None`` values for token options are treated as unset."""
+    client = _ScriptedClient(
+        [
+            (Status.OK, None),
+            (Status.OK, None),
+            (Status.OK, None),
+            (Status.OK, None),
+            (Status.UNAUTHORIZED, 'Bearer realm="api"'),
+            (Status.OK, None),
+        ]
+    )
+    cred = _OptionsAwareCredential()
+    cache = InMemoryTokenCache()
+    policy = BearerTokenPolicy(cred, "scope-a", cache=cache)
+
+    with Pipeline(client, policies=[policy]) as p:
+        p.run(_request(), DispatchContext.noop(), tenant_id=None)
+        p.run(_request(), DispatchContext.noop(), claims=None)
+        p.run(_request(), DispatchContext.noop(), auth_flows=None)
+        p.run(_request(), DispatchContext.noop(), tenant_id=None, claims=None, auth_flows=None)
+        resp = p.run(
+            _request(), DispatchContext.noop(), tenant_id=None, claims=None, auth_flows=None
+        )
+        p.run(_request(), DispatchContext.noop())
+
+    assert resp.status is Status.UNAUTHORIZED
+    assert cred.seen_options == [None, None]
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer default-1",
+        "Bearer default-1",
+        "Bearer default-1",
+        "Bearer default-1",
+        "Bearer default-1",
+        "Bearer default-2",
+    ]
+    cached = cache.get(("scope-a",))
+    assert cached is not None and cached.token == "default-2"
+
+
+async def test_async_bearer_explicit_none_token_options_preserve_caching_and_401_eviction() -> None:
+    """Async twin: explicit ``None`` token options preserve caching and 401 eviction."""
+    client = _ScriptedAsyncClient(
+        [
+            (Status.OK, None, None),
+            (Status.OK, None, None),
+            (Status.OK, None, None),
+            (Status.OK, None, None),
+            (Status.UNAUTHORIZED, "WWW-Authenticate", 'Bearer realm="api"'),
+            (Status.OK, None, None),
+        ]
+    )
+    cred = _OptionsAwareAsyncCredential()
+    cache = InMemoryTokenCache()
+    policy = AsyncBearerTokenPolicy(cred, "scope-a", cache=cache)
+
+    async with AsyncPipeline(client, policies=[policy]) as p:
+        await p.run(_request(), DispatchContext.noop(), tenant_id=None)
+        await p.run(_request(), DispatchContext.noop(), claims=None)
+        await p.run(_request(), DispatchContext.noop(), auth_flows=None)
+        await p.run(
+            _request(), DispatchContext.noop(), tenant_id=None, claims=None, auth_flows=None
+        )
+        resp = await p.run(
+            _request(), DispatchContext.noop(), tenant_id=None, claims=None, auth_flows=None
+        )
+        await p.run(_request(), DispatchContext.noop())
+
+    assert resp.status is Status.UNAUTHORIZED
+    assert cred.seen_options == [None, None]
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer default-1",
+        "Bearer default-1",
+        "Bearer default-1",
+        "Bearer default-1",
+        "Bearer default-1",
+        "Bearer default-2",
+    ]
+    cached = cache.get(("scope-a",))
+    assert cached is not None and cached.token == "default-2"
+
+
+def test_bearer_explicit_none_token_options_preserve_single_flight() -> None:
+    """Concurrent sync calls with ``None`` token options collapse into one fetch."""
+    client = _CapturingClient()
+    cred = _SlowCredential()
+    policy = BearerTokenPolicy(cred, "scope-a")
+    trace_ids = [f"{i:032x}" for i in range(300, 308)]
+
+    with Pipeline(client, policies=[policy]) as p:
+
+        def _send(trace: str) -> None:
+            p.run(
+                _request(),
+                DispatchContext(_instr(trace)),
+                tenant_id=None,
+                claims=None,
+                auth_flows=None,
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(_send, t) for t in trace_ids]
+            for future in futures:
+                future.result(timeout=5)
+
+    assert cred.calls == 1
+
+
+async def test_async_bearer_explicit_none_token_options_preserve_single_flight() -> None:
+    """Concurrent async calls with ``None`` token options collapse into one fetch."""
+    client = _CapturingAsyncClient()
+    cred = _SlowAsyncCredential()
+    policy = AsyncBearerTokenPolicy(cred, "scope-a")
+    trace_ids = [f"{i:032x}" for i in range(310, 318)]
+
+    async with AsyncPipeline(client, policies=[policy]) as p:
+        await asyncio.gather(
+            *(
+                p.run(
+                    _request(),
+                    DispatchContext(_instr(t)),
+                    tenant_id=None,
+                    claims=None,
+                    auth_flows=None,
+                )
+                for t in trace_ids
+            )
+        )
+
+    assert cred.calls == 1
+
+
+def test_bearer_empty_non_none_token_options_still_bypass_cache() -> None:
+    """Empty non-``None`` values (``""`` / ``[]``) still bypass the shared cache."""
+    client = _CapturingClient()
+    cred = _OptionsAwareCredential()
+    cache = InMemoryTokenCache()
+    policy = BearerTokenPolicy(cred, "scope-a", cache=cache)
+
+    with Pipeline(client, policies=[policy]) as p:
+        p.run(_request(), DispatchContext.noop())
+        p.run(_request(), DispatchContext.noop(), tenant_id="")
+        p.run(_request(), DispatchContext.noop(), claims="")
+        p.run(_request(), DispatchContext.noop(), auth_flows=[])
+        p.run(_request(), DispatchContext.noop())
+
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer default-1",
+        "Bearer tenant_id=''#2",
+        "Bearer claims=''#3",
+        "Bearer auth_flows=[]#4",
+        "Bearer default-1",
+    ]
+    assert cred.seen_options == [None, {"tenant_id": ""}, {"claims": ""}, {"auth_flows": []}]
+    cached = cache.get(("scope-a",))
+    assert cached is not None and cached.token == "default-1"
+
+
+async def test_async_bearer_empty_non_none_token_options_still_bypass_cache() -> None:
+    """Async twin: empty non-``None`` values (``""`` / ``[]``) still bypass the shared cache."""
+    client = _CapturingAsyncClient()
+    cred = _OptionsAwareAsyncCredential()
+    cache = InMemoryTokenCache()
+    policy = AsyncBearerTokenPolicy(cred, "scope-a", cache=cache)
+
+    async with AsyncPipeline(client, policies=[policy]) as p:
+        await p.run(_request(), DispatchContext.noop())
+        await p.run(_request(), DispatchContext.noop(), tenant_id="")
+        await p.run(_request(), DispatchContext.noop(), claims="")
+        await p.run(_request(), DispatchContext.noop(), auth_flows=[])
+        await p.run(_request(), DispatchContext.noop())
+
+    assert [c.headers.get("authorization") for c in client.calls] == [
+        "Bearer default-1",
+        "Bearer tenant_id=''#2",
+        "Bearer claims=''#3",
+        "Bearer auth_flows=[]#4",
+        "Bearer default-1",
+    ]
+    assert cred.seen_options == [None, {"tenant_id": ""}, {"claims": ""}, {"auth_flows": []}]
+    cached = cache.get(("scope-a",))
+    assert cached is not None and cached.token == "default-1"

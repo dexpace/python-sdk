@@ -166,6 +166,25 @@ class _SyncSingleFlight:
             self._cache.set(self._scopes, fetched, self._audience)
             return fetched
 
+    def fetch_uncached(self, provider: _SyncProvider) -> AccessTokenInfo:
+        """Fetch and validate a token without reading or updating the cache.
+
+        Used for calls carrying per-request options (``tenant_id``, ``claims``,
+        or ``auth_flows``) that narrow the token beyond the shared
+        ``(scopes, audience)`` cache key.
+
+        Args:
+            provider: Callable that fetches a token from the credential.
+
+        Returns:
+            A validated, non-expired token.
+
+        Raises:
+            ClientAuthenticationError: If the provider returns ``None`` or an
+                already-expired token.
+        """
+        return validate_fetched(provider(), now=self._clock.now())
+
     def _is_fresh(self, token: AccessTokenInfo | None) -> bool:
         return classify(token, now=self._clock.now(), margin=self._margin) is RefreshZone.FRESH
 
@@ -267,6 +286,25 @@ class _AsyncSingleFlight:
             self._kick_background(provider)
             return token
         return await self._blocking_refresh(provider)
+
+    async def fetch_uncached(self, provider: _AsyncProvider) -> AccessTokenInfo:
+        """Fetch and validate a token without reading or updating the cache.
+
+        Used for calls carrying per-request options (``tenant_id``, ``claims``,
+        or ``auth_flows``) that narrow the token beyond the shared
+        ``(scopes, audience)`` cache key.
+
+        Args:
+            provider: Awaitable-returning callable that fetches a token.
+
+        Returns:
+            A validated, non-expired token.
+
+        Raises:
+            ClientAuthenticationError: If the provider returns ``None`` or an
+                already-expired token.
+        """
+        return validate_fetched(await provider(), now=self._clock.now())
 
     async def _blocking_refresh(self, provider: _AsyncProvider) -> AccessTokenInfo:
         """Await the shared fetch, shielded from this waiter's cancellation."""
