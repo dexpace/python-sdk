@@ -45,6 +45,82 @@ def _check_chunk_size(chunk_size: int) -> None:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
 
 
+def _exact_length(chunks: Iterable[bytes], declared: int) -> Iterator[bytes]:
+    """Verify that ``chunks`` yields exactly ``declared`` bytes.
+
+    An overflowing chunk raises ``ValueError`` before being yielded so extra
+    bytes never reach the wire (preventing keep-alive connection corruption).
+    Once ``declared`` bytes have been read, any remaining items in ``chunks``
+    are checked for non-empty trailing data before the final chunk is yielded,
+    so a boundary-split overflow cannot commit a truncated body or race an
+    async server response.
+
+    Args:
+        chunks: Source iterable of ``bytes`` chunks.
+        declared: Non-negative expected total byte count.
+
+    Yields:
+        Non-empty chunks from ``chunks`` totalling ``declared`` bytes.
+
+    Raises:
+        ValueError: If ``chunks`` produces more or fewer than ``declared`` bytes.
+    """
+    sent = 0
+    it = iter(chunks)
+    try:
+        for chunk in it:
+            if not chunk:
+                continue
+            sent += len(chunk)
+            if sent > declared:
+                raise ValueError(f"body produced more than the declared {declared} bytes")
+            if sent == declared:
+                for extra in it:
+                    if extra:
+                        raise ValueError(f"body produced more than the declared {declared} bytes")
+                yield chunk
+                return
+            yield chunk
+    finally:
+        close = getattr(it, "close", None)
+        if callable(close):
+            close()
+    if sent != declared:
+        raise ValueError(f"body ended after {sent} of {declared} bytes")
+
+
+def _iter_body_chunks(body: RequestBody, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+    """Iterate ``body``, enforcing ``body.content_length()`` when known.
+
+    Args:
+        body: The outgoing request body.
+        chunk_size: Suggested chunk size forwarded to ``body.iter_bytes``.
+
+    Returns:
+        An iterator yielding the body's chunks, guarded by `_exact_length`
+        whenever ``body.content_length() >= 0``.
+    """
+    chunks = body.iter_bytes(chunk_size)
+    declared = body.content_length()
+    if declared >= 0:
+        return _exact_length(chunks, declared)
+    return chunks
+
+
+def _verify_empty_body(body: RequestBody, chunk_size: int = 64 * 1024) -> None:
+    """Drain a body declaring zero length and raise if it yields any bytes.
+
+    Args:
+        body: Request body whose ``content_length()`` is ``0``.
+        chunk_size: Suggested chunk size forwarded to ``body.iter_bytes``.
+
+    Raises:
+        ValueError: If ``body`` yields any non-empty chunk.
+    """
+    for _ in _exact_length(body.iter_bytes(chunk_size), 0):
+        pass
+
+
 def _form_urlencode(fields: Mapping[str, str], encoding: str) -> str:
     """Encode form fields as ``application/x-www-form-urlencoded`` (strict).
 
@@ -137,7 +213,7 @@ class RequestBody(ABC):
             The number of bytes written.
         """
         total = 0
-        for chunk in self.iter_bytes(chunk_size):
+        for chunk in _iter_body_chunks(self, chunk_size):
             stream.write(chunk)
             total += len(chunk)
         return total
@@ -165,7 +241,7 @@ class RequestBody(ABC):
         """
         if self.is_replayable():
             return self
-        return _BytesBody(b"".join(self.iter_bytes()), self.media_type())
+        return _BytesBody(b"".join(_iter_body_chunks(self)), self.media_type())
 
     # ----- Factories ------------------------------------------------------
 
@@ -392,7 +468,10 @@ class _StreamBody(RequestBody):
     def iter_bytes(self, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
         _check_chunk_size(chunk_size)
         self._once.claim(_STREAM_SINGLE_USE_MSG)
-        return self._iter(chunk_size)
+        chunks = self._iter(chunk_size)
+        if self._length >= 0:
+            return _exact_length(chunks, self._length)
+        return chunks
 
     def _iter(self, chunk_size: int) -> Iterator[bytes]:
         try:
@@ -436,7 +515,10 @@ class _IterBody(RequestBody):
         _check_chunk_size(chunk_size)
         del chunk_size  # caller-supplied chunk size is ignored; iterator chooses its own
         self._once.claim(_ITER_SINGLE_USE_MSG)
-        return self._iter()
+        chunks = self._iter()
+        if self._length >= 0:
+            return _exact_length(chunks, self._length)
+        return chunks
 
     def _iter(self) -> Iterator[bytes]:
         yield from self._chunks

@@ -11,7 +11,9 @@ harness (see ``conftest.py``), with no change to any test body below.
 
 from __future__ import annotations
 
+import io
 import logging
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -383,6 +385,75 @@ def test_replayable_buffering_failure_is_clean(sync_harness: SyncTransportHarnes
     assert sync_harness.sent_requests() == []
 
 
+@pytest.mark.parametrize(
+    "make_body",
+    [
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"hello"), content_length=3),
+            id="stream-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([b"he", b"llo"], content_length=3),
+            id="iter-multi-chunk-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([b"hel", b"lo"], content_length=3),
+            id="iter-boundary-split-overflow",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"x"), content_length=0),
+            id="stream-zero-declared-nonempty",
+        ),
+        pytest.param(
+            lambda: _DeclaredBody([b"he", b"llo"], declared=3),
+            id="custom-subclass-overflow",
+        ),
+    ],
+)
+def test_body_longer_than_declared_length_is_rejected(
+    sync_harness: SyncTransportHarness,
+    make_body: Callable[[], RequestBody],
+) -> None:
+    # A body yielding more bytes than its declared content_length must fail
+    # loudly rather than leaking extra bytes onto a pooled connection or
+    # silently sending a different length.
+    sync_harness.expect_response(200)
+    with pytest.raises(ValueError, match="declared"):
+        sync_harness.new_client().execute(_post(make_body()))
+
+
+@pytest.mark.parametrize(
+    "make_body",
+    [
+        pytest.param(
+            lambda: RequestBody.from_stream(io.BytesIO(b"hi"), content_length=5),
+            id="stream-short",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([b"h", b"i"], content_length=5),
+            id="iter-short",
+        ),
+        pytest.param(
+            lambda: RequestBody.from_iter([], content_length=5),
+            id="iter-empty-short",
+        ),
+        pytest.param(
+            lambda: _DeclaredBody([b"hi"], declared=5),
+            id="custom-subclass-short",
+        ),
+    ],
+)
+def test_body_shorter_than_declared_length_is_rejected(
+    sync_harness: SyncTransportHarness,
+    make_body: Callable[[], RequestBody],
+) -> None:
+    # A body yielding fewer bytes than its declared content_length must fail
+    # loudly instead of hanging or silently succeeding with a truncated body.
+    sync_harness.expect_response(200)
+    with pytest.raises(ValueError, match="bytes"):
+        sync_harness.new_client().execute(_post(make_body()))
+
+
 # --------------------------------------------------------------------------- #
 # Response lifecycle: adaptation failure + streaming close cascade.
 # --------------------------------------------------------------------------- #
@@ -555,3 +626,21 @@ class _FailingBody(RequestBody):
     def iter_bytes(self, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
         yield b"partial"
         raise OSError("disk gone")
+
+
+class _DeclaredBody(RequestBody):
+    """Custom ``RequestBody`` subclass declaring a fixed length for transport checks."""
+
+    def __init__(self, chunks: list[bytes], *, declared: int) -> None:
+        self._chunks = chunks
+        self._declared = declared
+
+    def media_type(self) -> MediaType | None:
+        return None
+
+    def content_length(self) -> int:
+        return self._declared
+
+    def iter_bytes(self, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+        del chunk_size
+        yield from self._chunks

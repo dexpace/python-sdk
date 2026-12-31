@@ -36,7 +36,11 @@ from dexpace.sdk.core.http.common import http_header_name
 from dexpace.sdk.core.http.common.headers import Headers
 from dexpace.sdk.core.http.common.protocol import Protocol
 from dexpace.sdk.core.http.request.request import Request
-from dexpace.sdk.core.http.request.request_body import RequestBody
+from dexpace.sdk.core.http.request.request_body import (
+    RequestBody,
+    _iter_body_chunks,
+    _verify_empty_body,
+)
 from dexpace.sdk.core.http.response.response import Response
 from dexpace.sdk.core.http.response.response_body import ResponseBody
 from dexpace.sdk.core.http.response.status import Status
@@ -160,7 +164,10 @@ class HttpxHttpClient:
         headers = _headers_to_pairs(sdk_headers)
         content: Iterator[bytes] | None = None
         if request.body is not None:
-            content = request.body.iter_bytes(_DEFAULT_CHUNK_SIZE)
+            if request.body.content_length() == 0:
+                _verify_empty_body(request.body, _DEFAULT_CHUNK_SIZE)
+            else:
+                content = _iter_body_chunks(request.body, _DEFAULT_CHUNK_SIZE)
             headers = _resolve_framing_headers(headers, request.body)
         else:
             headers = _strip_framing_headers(headers)

@@ -70,6 +70,7 @@ from dexpace.sdk.core.http.common.headers import Headers
 from dexpace.sdk.core.http.common.media_type import MediaType
 from dexpace.sdk.core.http.common.protocol import Protocol
 from dexpace.sdk.core.http.request.request import Request
+from dexpace.sdk.core.http.request.request_body import _exact_length, _verify_empty_body
 from dexpace.sdk.core.http.response.response import Response
 from dexpace.sdk.core.http.response.response_body import ResponseBody
 from dexpace.sdk.core.http.response.status import Status
@@ -233,7 +234,10 @@ class RequestsHttpClient:
         self.close()
 
 
-def _prepare_headers(request: Request, data: _SizedBody | Iterator[bytes] | None) -> dict[str, str]:
+def _prepare_headers(
+    request: Request,
+    data: _SizedBody | Iterator[bytes] | bytes | None,
+) -> dict[str, str]:
     """Resolve the outbound headers ``requests`` should send for ``request``.
 
     A caller-set ``Content-Type`` is authoritative; otherwise one is derived
@@ -261,26 +265,33 @@ def _prepare_headers(request: Request, data: _SizedBody | Iterator[bytes] | None
     return headers
 
 
-def _body_payload(body: RequestBody | None) -> _SizedBody | Iterator[bytes] | None:
+def _body_payload(body: RequestBody | None) -> _SizedBody | Iterator[bytes] | bytes | None:
     """Render ``body`` into the payload ``requests`` should send.
 
     A body whose length is known is wrapped in a `_SizedBody`, so ``requests``
     frames it with ``Content-Length`` and streams it without buffering the
-    whole payload. A body of unknown length is returned as a chunk iterator,
-    which ``requests`` sends with ``Transfer-Encoding: chunked``. This keeps
-    the two framing headers mutually exclusive on the wire.
+    whole payload while verifying the byte count matches the declared length.
+    A zero-length body is verified eagerly because ``requests`` treats any
+    zero-``__len__`` iterable as falsy and would skip iterating it. A body of
+    unknown length is returned as a chunk iterator, which ``requests`` sends
+    with ``Transfer-Encoding: chunked``. This keeps the two framing headers
+    mutually exclusive on the wire.
 
     Args:
         body: The request body, or ``None`` for a body-less request.
 
     Returns:
-        ``None`` for no body, a `_SizedBody` for a known-length body, or a
-        chunk iterator for an unknown-length body.
+        ``None`` for no body, ``b""`` for a verified zero-length body, a
+        `_SizedBody` for a positive known-length body, or a chunk iterator for
+        an unknown-length body.
     """
     if body is None:
         return None
     length = body.content_length()
-    if length >= 0:
+    if length == 0:
+        _verify_empty_body(body, _CHUNK_SIZE)
+        return b""
+    if length > 0:
         return _SizedBody(body, length)
     return body.iter_bytes(_CHUNK_SIZE)
 
@@ -290,7 +301,8 @@ class _SizedBody:
 
     Exposes ``__len__`` so ``requests`` sets ``Content-Length`` instead of
     falling back to ``Transfer-Encoding: chunked``, and ``__iter__`` so the
-    body is streamed chunk-by-chunk rather than materialised into memory. A
+    body is streamed chunk-by-chunk rather than materialised into memory while
+    enforcing that the produced byte count matches ``__len__``. A
     multi-gigabyte `FileRequestBody` therefore goes out framed by length
     without being read into RAM.
     """
@@ -305,7 +317,7 @@ class _SizedBody:
         return self._length
 
     def __iter__(self) -> Iterator[bytes]:
-        return self._body.iter_bytes(_CHUNK_SIZE)
+        return _exact_length(self._body.iter_bytes(_CHUNK_SIZE), self._length)
 
 
 def _build_response(request: Request, raw: requests.Response) -> Response:

@@ -24,6 +24,7 @@ import asyncio
 import logging
 import threading
 from collections import deque
+from collections.abc import Iterable, Iterator
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Self
 
@@ -384,6 +385,32 @@ def _clamp_timeout(timeout: float | None, granularity: float) -> float | None:
     return max(timeout, granularity)
 
 
+def _exact_length(chunks: Iterable[bytes], declared: int) -> Iterator[bytes]:
+    """Verify that ``chunks`` yields exactly ``declared`` bytes."""
+    sent = 0
+    it = iter(chunks)
+    try:
+        for chunk in it:
+            if not chunk:
+                continue
+            sent += len(chunk)
+            if sent > declared:
+                raise ValueError(f"body produced more than the declared {declared} bytes")
+            if sent == declared:
+                for extra in it:
+                    if extra:
+                        raise ValueError(f"body produced more than the declared {declared} bytes")
+                yield chunk
+                return
+            yield chunk
+    finally:
+        close = getattr(it, "close", None)
+        if callable(close):
+            close()
+    if sent != declared:
+        raise ValueError(f"body ended after {sent} of {declared} bytes")
+
+
 class _AdapterBase:
     """Shared preparation / adaptation logic for the sync and async adapters."""
 
@@ -441,9 +468,13 @@ class _AdapterBase:
             if str(request.method) in _ZERO_LENGTH_METHODS:
                 headers = headers.with_set("Content-Length", "0")
             return headers, b""
-        # Draining consumes a single-use body exactly once.
-        payload = b"".join(body.iter_bytes())
-        if body.content_length() >= 0:
+        # Draining consumes a single-use body exactly once; when the body
+        # declares a non-negative length, enforce an exact match so custom
+        # subclasses are checked identically to built-in factories.
+        declared = body.content_length()
+        chunks = body.iter_bytes()
+        payload = b"".join(_exact_length(chunks, declared) if declared >= 0 else chunks)
+        if declared >= 0:
             headers = headers.without("Transfer-Encoding").with_set(
                 "Content-Length", str(len(payload))
             )

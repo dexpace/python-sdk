@@ -41,6 +41,7 @@ from dexpace.sdk.core.errors import (
 from dexpace.sdk.core.http.common import http_header_name
 from dexpace.sdk.core.http.common.headers import Headers
 from dexpace.sdk.core.http.common.protocol import Protocol
+from dexpace.sdk.core.http.request.request_body import _iter_body_chunks, _verify_empty_body
 from dexpace.sdk.core.http.response.async_response import AsyncResponse
 from dexpace.sdk.core.http.response.async_response_body import AsyncResponseBody
 from dexpace.sdk.core.http.response.status import Status
@@ -91,21 +92,12 @@ class AiohttpHttpClient:
         if self._closed:
             raise ServiceRequestError("AiohttpHttpClient is closed")
         session = await self._ensure_session()
-        # Per-phase budgets (not a single ``total=``) so aiohttp raises the
-        # distinguishable ``ConnectionTimeoutError`` for a connect-phase stall
-        # and ``SocketTimeoutError`` for a read-phase stall. This keeps the
-        # connect -> request-error / read -> response-error split consistent
-        # with the other transports, which all use per-operation timeouts.
-        timeout_cfg = (
-            aiohttp.ClientTimeout(sock_connect=self.timeout, sock_read=self.timeout)
-            if self.timeout is not None
-            else None
-        )
-        data = _payload(request.body)
-        framed_headers = _with_content_type(_frame_length(request), request.body)
-        headers = _request_headers(framed_headers)
+        timeout_cfg = _timeout_config(self.timeout)
+        body_errors: list[ValueError] = []
+        data = await _prepare_payload(request.body, body_errors)
+        headers = _request_headers(_with_content_type(_frame_length(request), request.body))
         try:
-            ctx = session.request(
+            aio_response = await session.request(
                 method=str(request.method),
                 url=request.url.wire_form(),
                 headers=headers,
@@ -113,7 +105,6 @@ class AiohttpHttpClient:
                 timeout=timeout_cfg,
                 allow_redirects=False,
             )
-            aio_response = await ctx
         except aiohttp.ClientConnectorError as err:
             raise ServiceRequestError(f"Connect failed: {err}", error=err) from err
         except aiohttp.ConnectionTimeoutError as err:
@@ -127,17 +118,11 @@ class AiohttpHttpClient:
         except aiohttp.ClientResponseError as err:
             raise ServiceResponseError(f"Response error: {err}", error=err) from err
         except aiohttp.ClientError as err:
+            body_err = _unwrap_body_error(err, body_errors)
+            if body_err is not None:
+                raise body_err from None
             raise ServiceRequestError(f"Transport error: {err}", error=err) from err
-        try:
-            return _wrap_response(request, aio_response)
-        except (ValueError, TypeError) as err:
-            # A live response was received but could not be adapted (for
-            # example a non-numeric status line surfaced by a nonconformant
-            # peer). The native response must still be released — it is never
-            # reachable again once this call raises, so leaving it open would
-            # leak the underlying connection.
-            aio_response.release()
-            raise ServiceResponseError(f"Response adaptation failed: {err}", error=err) from err
+        return _adapt_response(request, aio_response)
 
     async def aclose(self) -> None:
         if self._closed:
@@ -231,19 +216,41 @@ def _request_headers(headers: Headers) -> list[tuple[str, str]]:
     return out
 
 
-def _payload(body: RequestBody | None) -> AsyncIterator[bytes] | None:
+async def _prepare_payload(
+    body: RequestBody | None,
+    body_errors: list[ValueError],
+) -> AsyncIterator[bytes] | None:
     """Adapt a sync ``RequestBody`` to an async iterator for aiohttp.
 
     aiohttp accepts async iterables for streaming uploads. We wrap
-    ``iter_bytes(8192)`` so chunks are yielded one at a time without
-    pre-buffering the full payload.
+    ``_iter_body_chunks`` so chunks are yielded one at a time without
+    pre-buffering the full payload while verifying the byte count matches
+    ``body.content_length()``. A body declaring zero length is verified
+    eagerly before headers hit the wire so an early server response cannot
+    race the length check.
+
+    Args:
+        body: The outgoing request body, or ``None``.
+        body_errors: Single-element collector capturing any length-mismatch
+            ``ValueError`` so ``execute`` can re-raise it directly if aiohttp
+            wraps it in ``ClientConnectionError``.
+
+    Returns:
+        An async chunk iterator, or ``None`` for a body-less or verified
+        zero-length request.
     """
     if body is None:
         return None
-    return _aiter_body(body)
+    if body.content_length() == 0:
+        await asyncio.to_thread(_verify_empty_body, body, _UPLOAD_CHUNK)
+        return None
+    return _aiter_body(body, body_errors)
 
 
-async def _aiter_body(body: RequestBody) -> AsyncIterator[bytes]:
+async def _aiter_body(
+    body: RequestBody,
+    body_errors: list[ValueError],
+) -> AsyncIterator[bytes]:
     """Yield a sync body's chunks without blocking the event loop.
 
     ``RequestBody.iter_bytes`` is synchronous, and for file/stream-backed
@@ -252,17 +259,22 @@ async def _aiter_body(body: RequestBody) -> AsyncIterator[bytes]:
 
     Args:
         body: The request body to stream.
+        body_errors: Collector receiving any length-mismatch ``ValueError``.
 
     Yields:
         Successive non-empty payload chunks.
     """
-    iterator = await asyncio.to_thread(body.iter_bytes, _UPLOAD_CHUNK)
-    while True:
-        chunk = await asyncio.to_thread(_next_chunk, iterator)
-        if chunk is None:
-            return
-        if chunk:
-            yield chunk
+    try:
+        iterator = await asyncio.to_thread(_iter_body_chunks, body, _UPLOAD_CHUNK)
+        while True:
+            chunk = await asyncio.to_thread(_next_chunk, iterator)
+            if chunk is None:
+                return
+            if chunk:
+                yield chunk
+    except ValueError as err:
+        body_errors.append(err)
+        raise
 
 
 def _next_chunk(iterator: Iterator[bytes]) -> bytes | None:
@@ -275,6 +287,53 @@ def _next_chunk(iterator: Iterator[bytes]) -> bytes | None:
         The next chunk, or ``None`` once the iterator is exhausted.
     """
     return next(iterator, None)
+
+
+def _timeout_config(timeout: float | None) -> aiohttp.ClientTimeout | None:
+    """Build per-phase aiohttp timeout budgets.
+
+    Per-phase budgets (not a single ``total=``) ensure aiohttp raises the
+    distinguishable ``ConnectionTimeoutError`` for a connect-phase stall
+    and ``SocketTimeoutError`` for a read-phase stall, keeping the
+    connect -> request-error / read -> response-error split consistent
+    with the other transports.
+    """
+    if timeout is None:
+        return None
+    return aiohttp.ClientTimeout(sock_connect=timeout, sock_read=timeout)
+
+
+def _unwrap_body_error(err: BaseException, body_errors: list[ValueError]) -> ValueError | None:
+    """Return a recorded body-length ``ValueError`` found anywhere in ``err``'s chain."""
+    if not body_errors:
+        return None
+    target = body_errors[0]
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [err]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        if current is target:
+            return target
+        seen.add(id(current))
+        stack.append(current.__cause__)
+        stack.append(current.__context__)
+    return None
+
+
+def _adapt_response(request: Request, aio_response: aiohttp.ClientResponse) -> AsyncResponse:
+    """Wrap ``aio_response``, releasing the connection if adaptation fails."""
+    try:
+        return _wrap_response(request, aio_response)
+    except (ValueError, TypeError) as err:
+        # A live response was received but could not be adapted (for
+        # example a non-numeric status line surfaced by a nonconformant
+        # peer). The native response must still be released — it is never
+        # reachable again once this call raises, so leaving it open would
+        # leak the underlying connection.
+        aio_response.release()
+        raise ServiceResponseError(f"Response adaptation failed: {err}", error=err) from err
 
 
 def _wrap_response(request: Request, aio_response: aiohttp.ClientResponse) -> AsyncResponse:

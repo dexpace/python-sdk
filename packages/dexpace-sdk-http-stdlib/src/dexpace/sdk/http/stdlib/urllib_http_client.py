@@ -77,6 +77,7 @@ from dexpace.sdk.core.errors import (
 from dexpace.sdk.core.http.common.headers import Headers
 from dexpace.sdk.core.http.common.protocol import Protocol
 from dexpace.sdk.core.http.request.request import Request
+from dexpace.sdk.core.http.request.request_body import _iter_body_chunks
 from dexpace.sdk.core.http.response.response import Response
 from dexpace.sdk.core.http.response.response_body import ResponseBody
 from dexpace.sdk.core.http.response.status import Status
@@ -278,7 +279,7 @@ def _prepare(request: Request) -> tuple[Headers, bytes | None]:
     headers = _resolve_content_type(request).without("Content-Length").without("Transfer-Encoding")
     if request.body is None:
         return headers, None
-    return headers, b"".join(request.body.iter_bytes())
+    return headers, b"".join(_iter_body_chunks(request.body))
 
 
 def _resolve_content_type(request: Request) -> Headers:

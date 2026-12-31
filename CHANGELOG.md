@@ -141,6 +141,13 @@ Changed).
   `asyncio_http_client`). Both now raise a `ServiceResponseError` worded
   `Invalid status code: …` for a status outside 100–599, matching the other
   adapters.
+- **Declared request body length enforcement** (`http.request.request_body`,
+  `http.request.async_request_body`, and all transport adapters). Bodies that
+  declare a non-negative `content_length()` and yield more or fewer bytes now
+  raise `ValueError` before any overflowing bytes reach the wire, preventing
+  keep-alive connection corruption on `RequestsHttpClient`, silent truncation
+  on `AiohttpHttpClient`, raw `LocalProtocolError` leaks on httpx, and silent
+  mismatch acceptance on stdlib transports.
 
 ### Verified
 
