@@ -50,6 +50,7 @@ import ssl as _ssl
 from collections.abc import Mapping
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Self
+from urllib.parse import quote
 
 from dexpace.sdk.core.errors import (
     ServiceRequestError,
@@ -378,7 +379,9 @@ def _split_url(url: Url) -> tuple[str, int, bool, str]:
         raise ServiceRequestError(f"URL missing host: {url!r}")
     secure = url.scheme == "https"
     port = url.port or (443 if secure else 80)
-    path = url.path or "/"
+    # The request line is written raw, so encode anything outside the RFC 3986
+    # path characters (space, non-ASCII, delimiters) and keep existing escapes.
+    path = quote(url.path or "/", safe="/%:@!$&'()*+,;=-._~")
     if len(url.query):
         path = f"{path}?{url.query.encode()}"
     return url.host, port, secure, path
