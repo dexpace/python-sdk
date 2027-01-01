@@ -127,9 +127,9 @@ class NamedKeyCredential:
 class BasicAuthCredential:
     """HTTP Basic credential — username + password, base64-encoded once.
 
-    Both halves are validated as non-empty at construction so a blank secret
-    is rejected immediately rather than silently base64-encoding an empty
-    ``user:pass`` pair.
+    Per RFC 7617 the username must be non-empty and must not contain a colon
+    (the server splits on the first one); the password may be empty, as APIs
+    that take the key as the username rely on.
     """
 
     __slots__ = ("_encoded",)
@@ -137,8 +137,10 @@ class BasicAuthCredential:
     def __init__(self, username: str, password: str) -> None:
         if not isinstance(username, str) or not isinstance(password, str):
             raise TypeError("username and password must be strings")
-        if not username or not password:
-            raise ValueError("username and password must not be empty")
+        if not username:
+            raise ValueError("username must not be empty")
+        if ":" in username:
+            raise ValueError("username must not contain a colon")
         raw = f"{username}:{password}".encode()
         self._encoded = base64.b64encode(raw).decode("ascii")
 
