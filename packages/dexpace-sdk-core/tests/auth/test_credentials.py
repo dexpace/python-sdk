@@ -100,11 +100,21 @@ class TestBasicAuthCredential:
         # base64("user:pass") = "dXNlcjpwYXNz"
         assert cred.encoded == "dXNlcjpwYXNz"
 
-    def test_rejects_empty(self) -> None:
-        with pytest.raises(ValueError):
-            BasicAuthCredential("user", "")
+    def test_rejects_empty_username(self) -> None:
         with pytest.raises(ValueError):
             BasicAuthCredential("", "pass")
+
+    def test_allows_empty_password(self) -> None:
+        # base64("sk_test_x:") = "c2tfdGVzdF94Og=="
+        assert BasicAuthCredential("sk_test_x", "").encoded == "c2tfdGVzdF94Og=="
+
+    def test_rejects_colon_in_username(self) -> None:
+        with pytest.raises(ValueError):
+            BasicAuthCredential("us:er", "pass")
+
+    def test_allows_colon_in_password(self) -> None:
+        # base64("user:pa:ss") = "dXNlcjpwYTpzcw=="
+        assert BasicAuthCredential("user", "pa:ss").encoded == "dXNlcjpwYTpzcw=="
 
     def test_repr_redacts(self) -> None:
         cred = BasicAuthCredential("alice", "hunter2")

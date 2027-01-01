@@ -1357,9 +1357,7 @@ def test_key_credential_policy_rejects_blank_secret_at_construction() -> None:
         KeyCredentialPolicy(KeyCredential(""), "X-API-Key")
 
 
-def test_basic_auth_policy_rejects_blank_secret_at_construction() -> None:
-    with pytest.raises(ValueError):
-        BasicAuthPolicy(BasicAuthCredential("user", ""))
+def test_basic_auth_policy_rejects_blank_username_at_construction() -> None:
     with pytest.raises(ValueError):
         BasicAuthPolicy(BasicAuthCredential("", "pass"))
 
