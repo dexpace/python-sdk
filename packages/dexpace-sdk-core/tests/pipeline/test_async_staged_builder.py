@@ -168,6 +168,20 @@ def test_from_pipeline_sansio_step_raises_value_error(
         AsyncStagedPipelineBuilder.from_pipeline(original)
 
 
+@pytest.mark.parametrize("before", [True, False])
+def test_cross_stage_insert_leaves_builder_unchanged(
+    async_transport: _AsyncStubTransport,
+    before: bool,
+) -> None:
+    builder = AsyncStagedPipelineBuilder(async_transport)
+    marker = _AsyncMarkerPolicy("original")
+    builder.append(marker)
+    insert = builder.insert_before if before else builder.insert_after
+    with pytest.raises(ValueError, match="append"):
+        insert(_AsyncMarkerPolicy, _AsyncSecondMarkerPolicy("other"))
+    assert builder._flatten() == [marker]
+
+
 def test_insert_second_pillar_via_splice_raises(
     async_transport: _AsyncStubTransport,
 ) -> None:

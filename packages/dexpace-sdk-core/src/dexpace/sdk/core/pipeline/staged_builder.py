@@ -210,11 +210,21 @@ class StagedPipelineBuilder:
         raise ValueError(f"No instance of {target.__name__} in the builder.")
 
     def insert_after(self, target: type[Policy], new: Policy) -> Self:
-        """Insert ``new`` immediately after the first ``target`` instance."""
+        """Insert ``new`` immediately after the first ``target`` instance.
+
+        Raises:
+            ValueError: If the target is absent, the stages differ, or the
+                stage only allows one policy.
+        """
         return self._splice(target, new, offset=1)
 
     def insert_before(self, target: type[Policy], new: Policy) -> Self:
-        """Insert ``new`` immediately before the first ``target`` instance."""
+        """Insert ``new`` immediately before the first ``target`` instance.
+
+        Raises:
+            ValueError: If the target is absent, the stages differ, or the
+                stage only allows one policy.
+        """
         return self._splice(target, new, offset=0)
 
     def remove(self, target: type[Policy]) -> Self:
@@ -320,6 +330,12 @@ class StagedPipelineBuilder:
         flat = self._flatten()
         for i, p in enumerate(flat):
             if isinstance(p, target):
+                if new.STAGE != p.STAGE:
+                    raise ValueError(
+                        f"Cannot insert {type(new).__name__} ({new.STAGE.name}) "
+                        f"next to {type(p).__name__} ({p.STAGE.name}). "
+                        "Use append() to place a policy in its declared stage."
+                    )
                 flat.insert(i + offset, new)
                 self._reload(flat)
                 return self

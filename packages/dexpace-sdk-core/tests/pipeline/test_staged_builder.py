@@ -178,6 +178,20 @@ class TestBatchAdd:
         assert not any(isinstance(p, _MarkerPolicy) for p in b._flatten())
 
 
+@pytest.mark.parametrize("before", [True, False])
+def test_cross_stage_insert_leaves_builder_unchanged(
+    transport: _StubTransport,
+    before: bool,
+) -> None:
+    builder = StagedPipelineBuilder(transport)
+    marker = _MarkerPolicy("original")
+    builder.append(marker)
+    insert = builder.insert_before if before else builder.insert_after
+    with pytest.raises(ValueError, match="append"):
+        insert(_MarkerPolicy, _SecondMarkerPolicy("other"))
+    assert builder._flatten() == [marker]
+
+
 class TestSurgicalEdits:
     @pytest.mark.req("PIPE-19")
     def test_replace_pillar(self, transport: _StubTransport) -> None:
