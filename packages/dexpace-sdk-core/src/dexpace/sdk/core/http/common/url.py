@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Self
@@ -13,6 +14,10 @@ from urllib.parse import urlsplit
 from furl import furl as _furl
 
 from ._query_codec import parse_query, render_query
+
+# Control characters in a URL component reach request lines and headers; CR,
+# LF and NUL enable header injection on transports that write the component raw.
+_CONTROL: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f]")
 
 type _QueryValue = str | Iterable[str]
 type _QueryEntries = Mapping[str, _QueryValue] | Iterable[tuple[str, _QueryValue]]
@@ -225,6 +230,20 @@ class Url:
     query: QueryParams = field(default_factory=QueryParams)
     fragment: str = ""
     userinfo: str | None = None
+
+    def __post_init__(self) -> None:
+        """Reject control characters in the URL components.
+
+        Raises:
+            ValueError: If ``scheme``, ``host``, ``path``, ``fragment`` or
+                ``userinfo`` contains a control character (0x00-0x1F, 0x7F),
+                such as CR or LF. ``Url.parse`` and the ``with_*`` helpers
+                also go through this check.
+        """
+        for name in ("scheme", "host", "path", "fragment", "userinfo"):
+            value = getattr(self, name)
+            if value is not None and _CONTROL.search(value):
+                raise ValueError(f"URL {name} contains control characters: {value!r}")
 
     def authority(self, *, with_userinfo: bool) -> str:
         """``[userinfo@]host[:port]`` — the netloc component.

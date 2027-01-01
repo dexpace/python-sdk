@@ -18,7 +18,7 @@ from .http_header_name import HttpHeaderName
 # "i" plus a combining mark, both of which would otherwise slip past a
 # lower-cased token check. Matching the original keeps case-folding ASCII-only
 # and locale-invariant (see ``_normalize``).
-_TOKEN: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_TOKEN: Final[re.Pattern[str]] = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
 # Any character outside RFC 7230 ``field-content`` (HTAB, SP, and VCHAR
 # 0x21-0x7E). Used only on the outbound-strict path: it also matches obs-text
@@ -275,7 +275,9 @@ def _normalize(name: _Name) -> str:
     # name fails here instead of being ASCII-folded by ``.lower()`` (see
     # ``_TOKEN``). Lower-casing a proven-ASCII string is locale-invariant — it
     # never triggers the Turkish dotless-i or Kelvin-sign special-casing traps.
-    if not _TOKEN.match(name):
+    # ``fullmatch`` rather than ``match`` with a ``$`` anchor: ``$`` also
+    # matches before a trailing newline, which would accept ``"X-Test\n"``.
+    if not _TOKEN.fullmatch(name):
         raise ValueError(f"invalid header name: {name!r}")
     return name.lower()
 
